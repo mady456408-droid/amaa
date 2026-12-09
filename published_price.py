@@ -92,6 +92,54 @@ def drop_index_emoji(index: int) -> str:
     return f"{index}."
 
 
+def _format_condition_badge(
+    seller_type: str | None = None,
+    seller_condition: str | None = None,
+) -> str:
+    """Return a clear Arabic condition badge distinguishing New vs Used (Amazon Resale)."""
+    is_resale = (seller_type or "").upper() == "AMAZON_RESALE" or bool(seller_condition)
+    if is_resale:
+        if seller_condition:
+            from telegram_publisher import format_resale_condition_arabic
+
+            cond_phrase = format_resale_condition_arabic(seller_condition)
+            # Extract short condition detail if present (e.g. "مستعمل - كالجديد" -> "كالجديد")
+            for prefix in ("♻️ المنتج مستعمل - ", "♻️ "):
+                if cond_phrase.startswith(prefix):
+                    detail = cond_phrase[len(prefix):].strip()
+                    if detail and detail != "المنتج من Amazon Resale وهو مستعمل":
+                        return f"♻️ <b>الحالة:</b> مستعمل — Amazon Resale ({html_escape(detail)})"
+        return "♻️ <b>الحالة:</b> مستعمل — Amazon Resale"
+    return "🆕 <b>الحالة:</b> جديد (أمازون)"
+
+
+def _format_price_comparison(
+    label: str,
+    emoji: str,
+    compare_price: float,
+    current_price: float,
+    currency: str = "EGP",
+    *,
+    lower_word: str = "أقل بـ",
+    higher_word: str = "أعلى بـ",
+    equal_word: str = "بدون تغيير",
+) -> str:
+    """Format a comparison price line with clear direction, percentage, and amount difference."""
+    compare_fmt = format_currency_amount(compare_price, currency)
+    if current_price <= 0 or compare_price <= 0:
+        return f"{emoji} <b>{label}:</b> {compare_fmt}"
+
+    diff = current_price - compare_price
+    pct = abs(diff) / compare_price * 100.0
+    if abs(diff) < 0.01 or pct < 0.05:
+        return f"{emoji} <b>{label}:</b> {compare_fmt}  ({equal_word})"
+
+    diff_fmt = format_currency_amount(abs(diff), currency)
+    if diff < 0:
+        return f"{emoji} <b>{label}:</b> {compare_fmt}  ({lower_word} <b>{pct:.1f}%</b> | -{diff_fmt})"
+    return f"{emoji} <b>{label}:</b> {compare_fmt}  ({higher_word} <b>{pct:.1f}%</b> | +{diff_fmt})"
+
+
 def calculate_publish_recommendation(
     current_price: float,
     original_publishing_price: float | None,
@@ -104,21 +152,21 @@ def calculate_publish_recommendation(
     """
     has_pub = original_publishing_price is not None and original_publishing_price > 0
     if has_pub and current_price > 0:
-        if current_price < original_publishing_price:
-            savings = original_publishing_price - current_price
-            return [
-                "🚨 <b>الحق انشره دلوقتي!</b>",
-                f"💰 <b>وفر:</b> {format_currency_amount(savings, currency)}",
-            ], True, savings
-        elif abs(current_price - original_publishing_price) < 0.01:
+        if abs(current_price - original_publishing_price) < 0.01:
             return [
                 "🚨 <b>السعر رجع لسعر النشر!</b>",
             ], True, 0.0
+        elif current_price < original_publishing_price:
+            savings = original_publishing_price - current_price
+            pct = (savings / original_publishing_price) * 100.0
+            return [
+                f"🚨 <b>الحق انشره دلوقتي!</b> — وفّر <b>{format_currency_amount(savings, currency)}</b> (<b>{pct:.1f}%</b>)",
+            ], True, savings
         else:
             diff = current_price - original_publishing_price
+            pct = (diff / original_publishing_price) * 100.0
             return [
-                "⚠️ <b>السعر أعلى من سعر النشر</b>",
-                f"📈 <b>أعلى بـ</b> {format_currency_amount(diff, currency)}",
+                f"⚠️ <b>السعر أعلى من سعر النشر</b> — أعلى بـ <b>{format_currency_amount(diff, currency)}</b> (<b>+{pct:.1f}%</b>)",
             ], False, -diff
     else:
         return [
@@ -140,6 +188,8 @@ def format_detailed_price_drop_message(
     original_publishing_price: float | None = None,
     asin: str | None = None,
     availability: str | None = None,
+    seller_type: str | None = None,
+    seller_condition: str | None = None,
 ) -> str:
     """Consolidated recommendation-first price alert formatter."""
     rec_lines, is_rec, diff = calculate_publish_recommendation(
@@ -149,17 +199,45 @@ def format_detailed_price_drop_message(
     )
 
     lines: list[str] = list(rec_lines)
+    lines.append(_format_condition_badge(seller_type=seller_type, seller_condition=seller_condition))
+    lines.append("")
+    lines.append(f"📦 <b>{html_escape(short_title(title, 80))}</b>")
     lines.append("")
 
     curr_fmt = format_currency_amount(current_price, currency) if current_price > 0 else "غير متوفر"
-    has_pub = original_publishing_price is not None and original_publishing_price > 0
-    pub_fmt = format_currency_amount(original_publishing_price, currency) if has_pub else "غير متوفر"
+    lines.append(f"💵 <b>السعر الحالي:</b> <b>{curr_fmt}</b>")
+    lines.append("━━━━━━━━━━━━━━")
 
-    lines.append(f"💰 <b>السعر الحالي:</b> {curr_fmt}")
-    lines.append(f"📌 <b>سعر النشر:</b> {pub_fmt}")
+    has_pub = original_publishing_price is not None and original_publishing_price > 0
+    if has_pub and original_publishing_price is not None:
+        lines.append(
+            _format_price_comparison(
+                "سعر النشر",
+                "📌",
+                original_publishing_price,
+                current_price,
+                currency,
+                lower_word="خصم",
+                higher_word="أعلى بـ",
+                equal_word="مطابق لسعر النشر",
+            )
+        )
+    else:
+        lines.append("📌 <b>سعر النشر:</b> غير متوفر")
 
     if previous_price and previous_price > 0 and abs(previous_price - current_price) > 0.01:
-        lines.append(f"🔄 <b>السعر السابق:</b> {format_currency_amount(previous_price, currency)}")
+        prev_emoji = "📉" if current_price < previous_price else "📈"
+        lines.append(
+            _format_price_comparison(
+                "السعر السابق",
+                prev_emoji,
+                previous_price,
+                current_price,
+                currency,
+                lower_word="انخفاض",
+                higher_word="ارتفاع",
+            )
+        )
 
     if stats and stats.get("has_data"):
         lowest = stats.get("lowest_price")
@@ -167,18 +245,17 @@ def format_detailed_price_drop_message(
         if current_price > 0 and (lowest is None or current_price < lowest):
             lowest = current_price
         if lowest and lowest > 0:
-            lines.append(f"📉 <b>أقل سعر مسجل:</b> {format_currency_amount(lowest, currency)}")
+            lowest_line = f"🏷️ <b>أقل سعر مسجل:</b> {format_currency_amount(lowest, currency)}"
             if lowest_at:
                 try:
                     dt = datetime.fromisoformat(lowest_at.replace("Z", "+00:00"))
-                    lines.append(f"📅 <b>تاريخ أقل سعر:</b> {dt.strftime('%d/%m/%Y')}")
+                    lowest_line += f"  ({dt.strftime('%d/%m/%Y')})"
                 except Exception:
-                    lines.append(f"📅 <b>تاريخ أقل سعر:</b> {lowest_at[:10]}")
+                    lowest_line += f"  ({lowest_at[:10]})"
+            lines.append(lowest_line)
 
     lines.append("")
     lines.append(availability or "📦 متوفر — أكتر من قطعة")
-    lines.append("")
-    lines.append(f"📦 <b>{html_escape(short_title(title, 80))}</b>")
     if asin:
         lines.append(f"🔗 ASIN: <code>{asin}</code>")
     elif product_url:
@@ -564,6 +641,67 @@ def generate_price_chart_image(
         return None
 
 
+def _format_smart_restock_body(
+    *,
+    header: str,
+    seller_type: str,
+    seller_condition: str | None = None,
+    title: str,
+    current_price: float,
+    reference_price: float,
+    previous_price: float | None = None,
+    currency: str = "EGP",
+    product_url: str | None = None,
+) -> str:
+    """Shared formatter for New and Amazon Resale smart restock alerts."""
+    curr_fmt = format_currency_amount(current_price, currency)
+    is_resale = seller_type == "AMAZON_RESALE"
+    ref_label = "السعر المرجعي لـ Resale" if is_resale else "السعر المرجعي"
+    prev_label = "آخر سعر" if is_resale else "آخر سعر قبل النفاد"
+
+    lines = [
+        header,
+        _format_condition_badge(seller_type=seller_type, seller_condition=seller_condition),
+        "",
+        f"📦 <b>{html_escape(short_title(title, 80))}</b>",
+        "",
+        f"💵 <b>السعر الحالي:</b> <b>{curr_fmt}</b>",
+        "━━━━━━━━━━━━━━",
+        _format_price_comparison(
+            ref_label,
+            "🔥" if current_price < reference_price else "📊",
+            reference_price,
+            current_price,
+            currency,
+            lower_word="أقل من المرجع بـ",
+            higher_word="أعلى من المرجع بـ",
+            equal_word="مطابق للمرجعي",
+        ),
+    ]
+
+    if previous_price is not None and previous_price > 0:
+        prev_emoji = "📉" if current_price < previous_price else ("📈" if current_price > previous_price else "🔄")
+        lines.append(
+            _format_price_comparison(
+                prev_label,
+                prev_emoji,
+                previous_price,
+                current_price,
+                currency,
+                lower_word="انخفاض",
+                higher_word="ارتفاع",
+            )
+        )
+        if current_price > previous_price:
+            lines.append("")
+            lines.append("💡 السعر الحالي أعلى من آخر سعر، لكنه ما زال أقل من السعر المرجعي.")
+
+    if product_url:
+        lines.extend(["", "🔗 <b>شوف العرض:</b>", product_url])
+
+    return "\n".join(lines)
+
+
 def format_smart_restock_message(
     *,
     title: str,
@@ -573,31 +711,16 @@ def format_smart_restock_message(
     currency: str = "EGP",
     product_url: str | None = None,
 ) -> str:
-    ref_discount = reference_price - current_price
-    ref_pct = (ref_discount / reference_price * 100.0) if reference_price > 0 else 0.0
-
-    curr_fmt = format_currency_amount(current_price, currency)
-    ref_fmt = format_currency_amount(reference_price, currency)
-
-    lines = [
-        "♻️ <b>رجع متاح بسعر ممتاز!</b>\n",
-        f"📦 <b>{short_title(title, 80)}</b>\n",
-        f"💰 <b>السعر الحالي:</b> {curr_fmt}",
-        f"📊 <b>السعر المرجعي:</b> {ref_fmt}",
-        f"🔥 <b>أقل من السعر المرجعي بـ</b> {ref_pct:.1f}%",
-    ]
-
-    if previous_price is not None and previous_price > 0:
-        prev_fmt = format_currency_amount(previous_price, currency)
-        lines.append(f"📉 <b>آخر سعر قبل النفاد:</b> {prev_fmt}\n")
-        lines.append("💡 السعر الحالي أعلى من آخر سعر، لكنه ما زال أقل بكثير من السعر المرجعي.")
-    else:
-        lines.append("")
-
-    if product_url:
-        lines.extend(["\n🔗 <b>شوف العرض:</b>", product_url])
-
-    return "\n".join(lines)
+    return _format_smart_restock_body(
+        header="✨ <b>رجع متاح بسعر ممتاز!</b>",
+        seller_type="NEW_AMAZON",
+        title=title,
+        current_price=current_price,
+        reference_price=reference_price,
+        previous_price=previous_price,
+        currency=currency,
+        product_url=product_url,
+    )
 
 
 def format_resale_smart_restock_message(
@@ -610,32 +733,86 @@ def format_resale_smart_restock_message(
     seller_condition: str | None = None,
     product_url: str | None = None,
 ) -> str:
-    from telegram_publisher import format_resale_condition_arabic
-    ref_discount = reference_price - current_price
-    ref_pct = (ref_discount / reference_price * 100.0) if reference_price > 0 else 0.0
+    return _format_smart_restock_body(
+        header="♻️ <b>Amazon Resale — رجع متاح بسعر ممتاز!</b>",
+        seller_type="AMAZON_RESALE",
+        seller_condition=seller_condition,
+        title=title,
+        current_price=current_price,
+        reference_price=reference_price,
+        previous_price=previous_price,
+        currency=currency,
+        product_url=product_url,
+    )
 
+
+def _format_restock_body(
+    *,
+    header: str,
+    seller_type: str,
+    seller_condition: str | None = None,
+    title: str,
+    current_price: float,
+    previous_price: float,
+    reference_price: float | None = None,
+    currency: str = "EGP",
+    stats: dict[str, Any] | None = None,
+    product_url: str | None = None,
+    link_label: str = "شوف العرض",
+) -> str:
+    """Shared formatter for New and Amazon Resale restock alerts."""
     curr_fmt = format_currency_amount(current_price, currency)
-    ref_fmt = format_currency_amount(reference_price, currency)
-    cond_phrase = format_resale_condition_arabic(seller_condition)
+    is_resale = seller_type == "AMAZON_RESALE"
+    ref_label = "السعر المرجعي لـ Resale" if is_resale else "السعر المرجعي"
+    prev_label = "آخر سعر" if is_resale else "آخر سعر قبل النفاد"
 
     lines = [
-        "♻️ <b>Amazon Resale — رجع متاح بسعر ممتاز!</b>\n",
-        f"<b>{cond_phrase}</b>",
-        f"📦 <b>{short_title(title, 80)}</b>\n",
-        f"💰 <b>سعر Resale الحالي:</b> {curr_fmt}",
-        f"📊 <b>السعر المرجعي لـ Resale:</b> {ref_fmt}",
-        f"🔥 <b>أقل من المرجع بـ</b> {ref_pct:.1f}%",
+        header,
+        _format_condition_badge(seller_type=seller_type, seller_condition=seller_condition),
+        "",
+        f"📦 <b>{html_escape(short_title(title, 80))}</b>",
+        "",
+        f"💵 <b>السعر الحالي:</b> <b>{curr_fmt}</b>",
     ]
 
-    if previous_price is not None and previous_price > 0:
-        prev_fmt = format_currency_amount(previous_price, currency)
-        lines.append(f"📉 <b>آخر سعر:</b> {prev_fmt}\n")
-        lines.append("💡 السعر الحالي أعلى من آخر سعر، لكنه ما زال أقل بكثير من السعر المرجعي.")
-    else:
-        lines.append("")
+    has_comparisons = (reference_price is not None and reference_price > 0) or previous_price > 0
+    if has_comparisons:
+        lines.append("━━━━━━━━━━━━━━")
+
+    if reference_price is not None and reference_price > 0:
+        ref_emoji = "📉" if current_price < reference_price else ("📈" if current_price > reference_price else "📊")
+        lines.append(
+            _format_price_comparison(
+                ref_label,
+                ref_emoji,
+                reference_price,
+                current_price,
+                currency,
+                lower_word="أقل من المرجع بـ",
+                higher_word="أعلى من المرجع بـ",
+                equal_word="مطابق للمرجعي",
+            )
+        )
+
+    if previous_price > 0:
+        prev_emoji = "📉" if current_price < previous_price else ("📈" if current_price > previous_price else "🔄")
+        lines.append(
+            _format_price_comparison(
+                prev_label,
+                prev_emoji,
+                previous_price,
+                current_price,
+                currency,
+                lower_word="انخفاض",
+                higher_word="ارتفاع",
+            )
+        )
+
+    if stats and stats.get("has_data") and stats.get("is_lowest"):
+        lines.append("🏆 <b>تنويه:</b> هذا السعر هو أقل سعر مسجل حتى الآن.")
 
     if product_url:
-        lines.extend(["\n🔗 <b>شوف العرض:</b>", product_url])
+        lines.extend(["", f"🔗 <b>{link_label}:</b>", product_url])
 
     return "\n".join(lines)
 
@@ -650,42 +827,18 @@ def format_restock_message(
     stats: dict[str, Any] | None = None,
     product_url: str | None = None,
 ) -> str:
-    savings = previous_price - current_price
-    drop_pct = (savings / previous_price * 100.0) if previous_price > 0 else 0.0
-
-    curr_fmt = format_currency_amount(current_price, currency)
-    prev_fmt = format_currency_amount(previous_price, currency)
-    savings_fmt = format_currency_amount(savings, currency)
-
-    lines = [
-        "🔄 <b>المنتج رجع متاح!</b>\n",
-        f"📦 <b>{short_title(title, 80)}</b>\n",
-        f"💰 <b>السعر الحالي:</b> {curr_fmt}",
-    ]
-    if reference_price is not None and reference_price > 0:
-        ref_fmt = format_currency_amount(reference_price, currency)
-        ref_pct = ((reference_price - current_price) / reference_price * 100.0)
-        lines.append(f"📊 <b>السعر المرجعي:</b> {ref_fmt}")
-        lines.append(f"📉 <b>أقل من المرجع بـ</b> {ref_pct:.1f}%")
-
-    if previous_price > 0:
-        lines.append(f"📉 <b>آخر سعر قبل نفاد المخزون:</b> {prev_fmt}")
-
-    if savings > 0:
-        lines.extend([
-            f"💵 <b>وفرت:</b> {savings_fmt}",
-            f"📊 <b>انخفاض:</b> {drop_pct:.1f}%\n",
-        ])
-    else:
-        lines.append("")
-
-    if stats and stats.get("has_data") and stats.get("is_lowest"):
-        lines.append("🏆 <b>أقل سعر مسجل حتى الآن!</b>")
-
-    if product_url:
-        lines.extend(["\n🔗 <b>اطلبه من هنا:</b>", product_url])
-
-    return "\n".join(lines)
+    return _format_restock_body(
+        header="🔄 <b>المنتج رجع متاح!</b>",
+        seller_type="NEW_AMAZON",
+        title=title,
+        current_price=current_price,
+        previous_price=previous_price,
+        reference_price=reference_price,
+        currency=currency,
+        stats=stats,
+        product_url=product_url,
+        link_label="اطلبه من هنا",
+    )
 
 
 def format_resale_price_drop_message(
@@ -702,14 +855,7 @@ def format_resale_price_drop_message(
     availability: str | None = None,
 ) -> str:
     """Consolidated recommendation-first Amazon Resale price alert formatter."""
-    from telegram_publisher import format_resale_condition_arabic
-    avail_str = availability
-    if not avail_str:
-        if seller_condition:
-            cond_phrase = format_resale_condition_arabic(seller_condition)
-            avail_str = f"📦 Available — Amazon Resale ({cond_phrase})"
-        else:
-            avail_str = "📦 Available — Amazon Resale"
+    avail_str = availability or "📦 متوفر — Amazon Resale"
 
     return format_detailed_price_drop_message(
         title=title,
@@ -721,6 +867,8 @@ def format_resale_price_drop_message(
         original_publishing_price=original_publishing_price,
         asin=asin,
         availability=avail_str,
+        seller_type="AMAZON_RESALE",
+        seller_condition=seller_condition,
     )
 
 
@@ -735,43 +883,16 @@ def format_resale_restock_message(
     stats: dict[str, Any] | None = None,
     product_url: str | None = None,
 ) -> str:
-    from telegram_publisher import format_resale_condition_arabic
-    curr_fmt = format_currency_amount(current_price, currency)
-    cond_phrase = format_resale_condition_arabic(seller_condition)
-
-    lines = [
-        "♻️ <b>Amazon Resale رجع!</b>\n",
-        f"<b>{cond_phrase}</b>",
-        f"📦 <b>{short_title(title, 80)}</b>\n",
-        f"💰 <b>السعر الحالي:</b> {curr_fmt}",
-    ]
-    if reference_price is not None and reference_price > 0:
-        ref_fmt = format_currency_amount(reference_price, currency)
-        ref_pct = ((reference_price - current_price) / reference_price * 100.0)
-        lines.append(f"📊 <b>السعر المرجعي لـ Resale:</b> {ref_fmt}")
-        lines.append(f"📉 <b>أقل من المرجع بـ</b> {ref_pct:.1f}%")
-
-    if previous_price > 0:
-        savings = previous_price - current_price
-        drop_pct = (savings / previous_price * 100.0) if previous_price > 0 else 0.0
-        prev_fmt = format_currency_amount(previous_price, currency)
-        savings_fmt = format_currency_amount(savings, currency)
-
-        lines.append(f"📉 <b>آخر سعر:</b> {prev_fmt}")
-        if savings > 0:
-            lines.extend([
-                f"💵 <b>وفرت:</b> {savings_fmt}",
-                f"📊 <b>انخفاض:</b> {drop_pct:.1f}%\n",
-            ])
-        else:
-            lines.append("")
-    else:
-        lines.append("")
-
-    if stats and stats.get("has_data") and stats.get("is_lowest"):
-        lines.append("🏷️ <b>تنويه:</b> هذا السعر هو أقل سعر مسجل بالمرصد حتى الآن.")
-
-    if product_url:
-        lines.extend(["\n🔗 <b>شوف العرض:</b>", product_url])
-
-    return "\n".join(lines)
+    return _format_restock_body(
+        header="♻️ <b>Amazon Resale رجع!</b>",
+        seller_type="AMAZON_RESALE",
+        seller_condition=seller_condition,
+        title=title,
+        current_price=current_price,
+        previous_price=previous_price,
+        reference_price=reference_price,
+        currency=currency,
+        stats=stats,
+        product_url=product_url,
+        link_label="شوف العرض",
+    )
