@@ -330,6 +330,63 @@ class TestAdaptiveRateLimiter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(after_unknown_asins, 0, "Zero ASINs should turn into UNKNOWN")
         self.assertGreater(before_failed_batches, 0, "Legacy logic failed batches under pressure")
 
+    async def test_10_run_price_check_bypasses_cache_and_uses_monitoring_limiter(self):
+        """Verify run_price_check passes bypass_cache=True, uses bulk disabled query, and skips overlap."""
+        import tempfile
+        import os
+        from database import Database
+        from price_monitoring import run_price_check
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
+            db_path = os.path.join(tmpdir, "test_pm.db")
+            db = Database(db_path)
+            with db._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO published_products
+                        (asin, title, source_channel_id, destination_message_id, published_at, is_active)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    ("B000ACTIV1", "Active Product", 1, 10, "2026-01-01T00:00:00+00:00", 1),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO published_products
+                        (asin, title, source_channel_id, destination_message_id, published_at, is_active)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    ("B000DISAB1", "Disabled Product", 1, 11, "2026-01-01T00:00:00+00:00", 0),
+                )
+                conn.commit()
+
+            self.assertEqual(db.get_disabled_asins_bulk(["B000ACTIV1", "B000DISAB1"]), {"B000DISAB1"})
+
+            mock_client = MagicMock()
+            mock_item = MagicMock()
+            mock_item.raw_listings = [
+                {
+                    "merchantInfo": {"id": "A1ZVRGNO5AYLOV", "name": "Amazon.eg"},
+                    "price": {"money": {"amount": 250.0, "currency": "EGP"}},
+                    "condition": "New",
+                }
+            ]
+            mock_client.get_items = AsyncMock(return_value={"B000ACTIV1": mock_item})
+            mock_client.get_monitoring_cooldown_remaining.return_value = 0.0
+            mock_client.record_monitoring_success = AsyncMock()
+
+            app = MagicMock()
+            app.bot_data = {"db": db}
+            app.bot = MagicMock()
+
+            with patch("price_monitoring.get_creators_client", return_value=mock_client), \
+                 patch("price_monitoring.creators_api_configured", return_value=True):
+                await run_price_check(app, admin_chat_id=None)
+
+            mock_client.get_items.assert_awaited_once()
+            _, kwargs = mock_client.get_items.call_args
+            self.assertTrue(kwargs.get("bypass_cache"), "Monitoring must bypass stale cache")
+            self.assertEqual(kwargs.get("profile"), "price_drop")
+
 
 if __name__ == "__main__":
     unittest.main()

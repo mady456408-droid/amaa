@@ -78,13 +78,13 @@ class Database:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=15.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA busy_timeout=10000;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         return conn
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
             mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
             logger.info("DATABASE INIT: db_path=%s journal_mode=%s", self.db_path, mode)
             assert str(mode).upper() == "WAL", f"WAL mode verification failed: got {mode}"
@@ -2670,4 +2670,32 @@ class Database:
         if row and row["is_active"] is not None and int(row["is_active"]) == 0:
             return True
         return False
+
+    def get_disabled_asins_bulk(self, asins: list[str]) -> set[str]:
+        """Return uppercase ASINs whose latest published row has is_active = 0."""
+        if not asins:
+            return set()
+        asins_upper = list({a.strip().upper() for a in asins if a})
+        disabled: set[str] = set()
+        with self._connect() as conn:
+            for i in range(0, len(asins_upper), 500):
+                chunk = asins_upper[i : i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"""
+                    SELECT UPPER(p.asin) AS asin, p.is_active
+                    FROM published_products p
+                    INNER JOIN (
+                        SELECT UPPER(asin) AS u_asin, MAX(published_at) AS max_at
+                        FROM published_products
+                        WHERE UPPER(asin) IN ({placeholders})
+                        GROUP BY UPPER(asin)
+                    ) latest ON UPPER(p.asin) = latest.u_asin AND p.published_at = latest.max_at
+                    """,
+                    chunk,
+                ).fetchall()
+                for r in rows:
+                    if r["is_active"] is not None and int(r["is_active"]) == 0:
+                        disabled.add(r["asin"])
+        return disabled
 

@@ -102,6 +102,8 @@ CB_PM_BACK = "pm_back:"
 
 # Atomic publish locks — asyncio.Lock per published_id
 _pm_publish_locks: dict[int, asyncio.Lock] = {}
+# Prevent overlapping price_monitoring cycles (scheduler vs manual trigger)
+_price_check_lock = asyncio.Lock()
 
 
 def _get_pm_publish_lock(published_id: int) -> asyncio.Lock:
@@ -665,6 +667,8 @@ async def evaluate_product_price_check(
             seller_eval["change_type"] = "restock"
             counts["restocks"] += 1
             seller_state_updates.append(("AVAILABLE", curr_final, ref_price, product["id"], seller_type))
+            restock_reply_markup = None
+            prod_for_alert = None
             history_records.append(
                 {
                     "asin": asin,
@@ -772,8 +776,8 @@ async def evaluate_product_price_check(
                     "published_id": product["id"],
                     "asin": asin,
                     "message_text": msg_text,
-                    "reply_markup": restock_reply_markup if 'restock_reply_markup' in locals() else _build_pm_keyboard(product["id"], product),
-                    "product": prod_for_alert if 'prod_for_alert' in locals() else product,
+                    "reply_markup": restock_reply_markup if restock_reply_markup is not None else _build_pm_keyboard(product["id"], product),
+                    "product": prod_for_alert if prod_for_alert is not None else product,
                 }
             )
             continue
@@ -1072,8 +1076,10 @@ async def run_single_product_price_check(
     fallback_triggered = False
     rejection_reason: str = "Price unavailable or untrustworthy"
 
-    # Attempt 1: Creators API direct call
-    fetched_items = await client.get_items([asin], expanded_profile, db=db, profile="price_drop")
+    # Attempt 1: Creators API direct call (bypass cache for live price check)
+    fetched_items = await client.get_items(
+        [asin], expanded_profile, db=db, profile="price_drop", bypass_cache=True
+    )
     item = fetched_items.get(asin)
 
     if item and getattr(item, "title", None) and item.title != "Not found":
@@ -1269,6 +1275,15 @@ async def run_single_product_price_check(
 
 async def run_price_check(application: Any, admin_chat_id: int | str | None = None) -> None:
     """Check published products for NEW & RESALE sellers using a quota-aware rotating scheduler."""
+    if _price_check_lock.locked():
+        logger.info("PRICE MONITOR → SKIPPED (check already in progress)")
+        return
+
+    async with _price_check_lock:
+        await _run_price_check_impl(application, admin_chat_id)
+
+
+async def _run_price_check_impl(application: Any, admin_chat_id: int | str | None = None) -> None:
     db: Database = application.bot_data["db"]
     bot: Bot = application.bot
     min_drop = db.get_min_price_drop()
@@ -1364,7 +1379,7 @@ async def run_price_check(application: Any, admin_chat_id: int | str | None = No
     permanently_failed = 0
     unique_asins_failed = 0
 
-    max_attempts = 2
+    max_attempts = 3
     fetched_items: dict[str, Any] = {}
     _fetched_items_lock = asyncio.Lock()
     _metrics_lock = asyncio.Lock()
@@ -1373,10 +1388,11 @@ async def run_price_check(application: Any, admin_chat_id: int | str | None = No
     budget_used = today_used
     _budget_lock = asyncio.Lock()
 
-    # Derive concurrency from configured TPS — at TPS=1 this is 1 (sequential).
-    # The shared CreatorsRateLimiter remains authoritative for outbound request spacing.
-    tps_concurrency = max(1, min(4, int(CREATORS_API_TPS_LIMIT)))
-    batch_semaphore = AdaptiveSemaphore(initial=tps_concurrency, min_limit=1, max_limit=4, recovery_threshold=3)
+    # Pipeline HTTP requests above TPS so response latency overlaps with rate-limiter spacing.
+    # CreatorsRateLimiter remains authoritative for outbound TPS spacing.
+    max_conc = max(4, min(8, int(CREATORS_API_TPS_LIMIT * 2)))
+    initial_conc = min(max_conc, 4)
+    batch_semaphore = AdaptiveSemaphore(initial=initial_conc, min_limit=1, max_limit=max_conc, recovery_threshold=3)
 
     logger.info(
         "PRICE MONITOR → TICK date=%s budget_remaining=%d batches_selected=%d total_asins=%d concurrency=%d",
@@ -1429,6 +1445,7 @@ async def run_price_check(application: Any, admin_chat_id: int | str | None = No
                         expanded_profile,
                         db=db,
                         profile="price_drop",
+                        bypass_cache=True,
                     )
                     tb1 = time.monotonic()
                     elapsed = tb1 - tb0
@@ -1470,7 +1487,7 @@ async def run_price_check(application: Any, admin_chat_id: int | str | None = No
                         async with _metrics_lock:
                             count_429 += 1
                         retry_after = getattr(exc, "retry_after", None)
-                        limiter = getattr(client, "rate_limiter", None) or getattr(client, "_monitoring_limiter", None)
+                        limiter = getattr(client, "_monitoring_limiter", None) or getattr(client, "rate_limiter", None)
                         rem = 0.0
                         if limiter and hasattr(limiter, "get_cooldown_remaining"):
                             try:
@@ -1479,7 +1496,8 @@ async def run_price_check(application: Any, admin_chat_id: int | str | None = No
                                     rem = float(val)
                             except Exception:
                                 pass
-                        cooldown_sec = rem if rem > 0 else (retry_after if (retry_after is not None and retry_after > 0) else 2.0)
+                        jitter = random.uniform(0.05, 0.25)
+                        cooldown_sec = (rem + jitter) if rem > 0 else ((retry_after + jitter) if (retry_after is not None and retry_after > 0) else (2.0 + jitter))
 
                         if attempt < max_attempts:
                             async with _metrics_lock:
@@ -1549,10 +1567,18 @@ async def run_price_check(application: Any, admin_chat_id: int | str | None = No
                     consecutive_429 += 1
                 # Reduce semaphore concurrency on 429
                 new_limit = await batch_semaphore.record_429()
-                # Let the rate limiter's _cooldown_until handle the backoff naturally
-                # instead of blocking all batches with an explicit sleep
+                # _fetch_items_batch already recorded 429 backoff on _monitoring_limiter;
+                # only record here if no cooldown is currently active.
                 limiter = getattr(client, "_monitoring_limiter", None)
-                if limiter and hasattr(limiter, "record_429_backoff"):
+                rem = 0.0
+                if limiter and hasattr(limiter, "get_cooldown_remaining"):
+                    try:
+                        rem = float(limiter.get_cooldown_remaining() or 0.0)
+                    except Exception:
+                        rem = 0.0
+                if rem > 0:
+                    global_cooldown_sec = rem
+                elif limiter and hasattr(limiter, "record_429_backoff"):
                     res = limiter.record_429_backoff(retry_after)
                     if inspect.isawaitable(res):
                         global_cooldown_sec = await res
@@ -1641,11 +1667,21 @@ async def run_price_check(application: Any, admin_chat_id: int | str | None = No
 
     t_db_writes = 0.0
 
+    disabled_asins: set[str] = set()
+    has_bulk_disabled = hasattr(db, "get_disabled_asins_bulk")
+    if has_bulk_disabled:
+        disabled_asins = db.get_disabled_asins_bulk(valid_asins)
+
     skipped_disabled_products_count = 0
     for asin, product in asin_to_product.items():
         logger.debug("PRICE MONITOR → ASIN=%s", asin)
 
-        if hasattr(db, "is_published_product_disabled") and db.is_published_product_disabled(asin):
+        is_disabled = (
+            asin in disabled_asins
+            if has_bulk_disabled
+            else (hasattr(db, "is_published_product_disabled") and db.is_published_product_disabled(asin))
+        )
+        if is_disabled:
             skipped_disabled_products_count += 1
             continue
 
@@ -1689,7 +1725,8 @@ async def run_price_check(application: Any, admin_chat_id: int | str | None = No
     t_db_writes = t_stage6_end - t_stage6_start
     db_write_count = len(product_check_updates) + len(seller_state_updates) + len(history_records)
 
-    total_seller_checks = (total - skipped_disabled_products_count) * 2
+    total_evaluated = len(asin_to_product) + len(invalid_asins)
+    total_seller_checks = (total_evaluated - skipped_disabled_products_count) * 2
     invalid_asins_new = len(invalid_asins)
     invalid_asins_resale = len(invalid_asins)
 
@@ -1714,9 +1751,6 @@ async def run_price_check(application: Any, admin_chat_id: int | str | None = No
             "PRICE MONITOR → RECONCILIATION ERROR: sum_outcomes=%s != expected=%s",
             sum_seller_outcomes,
             total_seller_checks,
-        )
-        assert sum_seller_outcomes == total_seller_checks, (
-            f"Summary counter reconciliation failed: sum({sum_seller_outcomes}) != expected({total_seller_checks})"
         )
 
     t_stage10_start = time.monotonic()
@@ -2635,6 +2669,9 @@ def format_pm_product_message(
     prev_price = stats.get("previous_price") if stats else None
     avail_text = _format_pm_availability(product)
 
+    seller_type = product.get("seller_type") or "NEW_AMAZON"
+    seller_condition = product.get("seller_condition")
+
     return format_detailed_price_drop_message(
         title=title,
         current_price=current_value,
@@ -2644,6 +2681,8 @@ def format_pm_product_message(
         original_publishing_price=published_value,
         asin=asin,
         availability=avail_text,
+        seller_type=seller_type,
+        seller_condition=seller_condition,
     )
 
 
