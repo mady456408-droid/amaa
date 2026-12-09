@@ -26,12 +26,12 @@ _FAILURE_BOT = Bot(token=BOT_TOKEN) if BOT_TOKEN else None
 
 # Priority 1 — Amazon clip-coupon widget (checkbox / Apply coupon)
 WIDGET_COUPON_SELECTORS = [
-    ".newCouponBadge",
     ".couponLabelText",
-    "#couponBadgeRegularVpc",
-    ".couponBadgeRegularVpc",
     "[id*='couponText']",
     "#couponText",
+    ".newCouponBadge",
+    "#couponBadgeRegularVpc",
+    ".couponBadgeRegularVpc",
     "[id*='couponLabel']",
     "[id*='vpcButton'] label",
     ".vpc_coupon_message",
@@ -76,6 +76,7 @@ LIST_PRICE_SELECTORS = [
 ]
 
 COUPON_APPLIED_SEARCH_SELECTORS = [
+    "[id^='donepctch']:not(.aok-hidden)",
     "#coupon_feature_div",
     "#promoPriceBlockMessage",
     "[id*='coupon_feature_div']",
@@ -241,8 +242,10 @@ async def _collect_text_snippets(locator) -> list[str]:
                 for (let i = 0; i < 4 && node; i++) {
                     const cls = (node.className || '').toString().toLowerCase();
                     const id = (node.id || '').toString().toLowerCase();
+                    const owner = (node.getAttribute && node.getAttribute('data-csa-c-owner') || '').toLowerCase();
                     if (cls.includes('coupon') || id.includes('coupon')
-                        || cls.includes('promo') || id.includes('promo')) {
+                        || cls.includes('promo') || id.includes('promo')
+                        || owner === 'promotionsdiscovery') {
                         return (node.innerText || node.textContent || '').trim();
                     }
                     node = node.parentElement;
