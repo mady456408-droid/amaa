@@ -1,4 +1,5 @@
 import logging
+import os
 import re
 
 import httpx
@@ -30,7 +31,10 @@ try:
 except Exception:
     pass
 
-from config import REDIRECT_PROXY_URL, REDIRECT_TIMEOUT_SEC, USER_AGENT
+import config as _config
+from config import REDIRECT_TIMEOUT_SEC, USER_AGENT
+
+REDIRECT_PROXY_URL = getattr(_config, "REDIRECT_PROXY_URL", os.getenv("REDIRECT_PROXY_URL", "")).strip()
 from promotion_handler import (
     extract_promotion_id,
     is_promotion_url,
