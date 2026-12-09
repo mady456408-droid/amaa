@@ -7,6 +7,7 @@ from typing import Literal, TypedDict
 logger = logging.getLogger(__name__)
 
 _INVISIBLE = ("\u200f", "\u200e", "\u202a", "\u202b", "\u202c", "\ufeff", "\xa0")
+_DIGIT_TRANS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٫٬", "01234567890123456789.,")
 
 _PRICE_EPSILON = 0.01
 
@@ -19,7 +20,7 @@ class CouponPriceResult(TypedDict):
 
 
 def _strip_invisible(text: str) -> str:
-    out = text
+    out = text.translate(_DIGIT_TRANS)
     for ch in _INVISIBLE:
         out = out.replace(ch, "")
     return re.sub(r"\s+", " ", out).strip()

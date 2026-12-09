@@ -6,8 +6,9 @@ import re
 logger = logging.getLogger(__name__)
 
 _INVISIBLE = ("\u200f", "\u200e", "\u202a", "\u202b", "\u202c", "\ufeff", "\xa0")
+_DIGIT_TRANS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٫٬", "01234567890123456789.,")
 
-_MAX_RAW_LEN = 200
+_MAX_RAW_LEN = 350
 _MAX_OUTPUT_LEN = 80
 
 _GARBAGE_PHRASES = (
@@ -28,28 +29,45 @@ _RE_APPLY_EGP_COUPON = re.compile(
 _RE_EGP_OFF_COUPON_APPLIED = re.compile(
     r"(?i)egp\s*([\d,]+(?:\.\d+)?)\s*off\s+coupon\s*applied?"
 )
+_RE_SAVE_EGP_COUPON = re.compile(
+    r"(?i)(?:save|extra)\s+egp\s*([\d,]+(?:\.\d+)?)\s*(?:off\s+)?(?:with\s+)?coupon"
+)
+_RE_EGP_OFF_COUPON = re.compile(
+    r"(?i)(?:extra\s+)?egp\s*([\d,]+(?:\.\d+)?)\s*off\s+coupon"
+)
 _RE_APPLY_PCT_COUPON = re.compile(
     r"(?i)apply\s*([\d,]+(?:\.\d+)?)\s*%\s*coupon"
 )
-_RE_PCT_COUPON = re.compile(r"(?i)([\d,]+(?:\.\d+)?)\s*%\s*coupon")
+_RE_SAVE_PCT_COUPON = re.compile(
+    r"(?i)(?:save|extra)\s*([\d,]+(?:\.\d+)?)\s*%\s*(?:off\s+)?(?:with\s+)?coupon"
+)
+_RE_PCT_COUPON = re.compile(r"(?i)(?:extra\s+)?([\d,]+(?:\.\d+)?)\s*%\s*(?:off\s+)?coupon")
 
 # Arabic Amazon coupon patterns
 _RE_AR_TATBIQ_EGP_COUPON = re.compile(
-    r"(?i)تطبيق\s*egp\s*([\d,]+(?:\.\d+)?)\s*كوبون"
+    r"(?i)تطبيق\s*(?:egp\s*([\d,]+(?:\.\d+)?)\s*(?:كوبون|قسيمة)|([\d,]+(?:\.\d+)?)\s*(?:جنيه|egp)\s*(?:كوبون|قسيمة)|(?:كوبون|قسيمة)\s*(?:خصم\s*)?([\d,]+(?:\.\d+)?)\s*(?:جنيه|egp))"
 )
 _RE_AR_COUPON_EGP = re.compile(
-    r"(?i)كوبون\s*egp\s*([\d,]+(?:\.\d+)?)"
+    r"(?i)(?:كوبون|قسيمة)\s*(?:خصم\s*|شراء\s*)?egp\s*([\d,]+(?:\.\d+)?)"
 )
 _RE_AR_TATBIQ_COUPON_PCT = re.compile(
-    r"تطبيق\s*كوبون\s*([\d,]+(?:\.\d+)?)\s*%"
+    r"تطبيق\s*(?:كوبون|قسيمة)\s*(?:خصم\s*)?([\d,]+(?:\.\d+)?)\s*%"
 )
-_RE_AR_WAFR_JINEH = re.compile(r"وفر\s*([\d,]+(?:\.\d+)?)\s*جنيه")
-_RE_AR_COUPON_JINEH = re.compile(r"كوبون\s*([\d,]+(?:\.\d+)?)\s*جنيه")
-_RE_AR_KHASM_PCT = re.compile(r"خصم\s*([\d,]+(?:\.\d+)?)\s*%")
+_RE_AR_WAFR_JINEH = re.compile(
+    r"(?:وفر|خصم)\s*([\d,]+(?:\.\d+)?)\s*(?:جنيه|egp)(?:\s*(?:باستخدام|مع)\s*(?:ال)?(?:كوبون|قسيمة))?",
+    re.I,
+)
+_RE_AR_COUPON_JINEH = re.compile(
+    r"(?:كوبون|قسيمة)\s*(?:خصم\s*|شراء\s*)?([\d,]+(?:\.\d+)?)\s*(?:جنيه|egp)",
+    re.I,
+)
+_RE_AR_KHASM_PCT = re.compile(
+    r"(?:خصم|وفر|كوبون|قسيمة)\s*(?:خصم\s*)?([\d,]+(?:\.\d+)?)\s*%"
+)
 
 
 def _strip_invisible(text: str) -> str:
-    out = text
+    out = text.translate(_DIGIT_TRANS)
     for ch in _INVISIBLE:
         out = out.replace(ch, "")
     return re.sub(r"\s+", " ", out).strip()
@@ -82,18 +100,23 @@ def _is_label_only(t: str) -> bool:
     return bool(re.fullmatch(r"(?i)coupons?\s*:?", t.strip())) or t.strip() in (
         "كوبون",
         "كوبون:",
+        "قسيمة",
+        "قسيمة:",
     )
 
 
 def _has_coupon_keyword(t: str) -> bool:
-    return bool(re.search(r"(?i)\bcoupons?\b", t)) or "كوبون" in t
+    return bool(re.search(r"(?i)\bcoupons?\b", t)) or "كوبون" in t or "قسيمة" in t
 
 
 def _matches_core_patterns(t: str) -> bool:
     return bool(
         _RE_APPLY_EGP_COUPON.search(t)
         or _RE_EGP_OFF_COUPON_APPLIED.search(t)
+        or _RE_SAVE_EGP_COUPON.search(t)
+        or _RE_EGP_OFF_COUPON.search(t)
         or _RE_APPLY_PCT_COUPON.search(t)
+        or _RE_SAVE_PCT_COUPON.search(t)
         or _RE_PCT_COUPON.search(t)
         or _RE_AR_TATBIQ_EGP_COUPON.search(t)
         or _RE_AR_COUPON_EGP.search(t)
@@ -134,10 +157,10 @@ def matches_coupon_pattern(text: str | None) -> bool:
             return True
         if re.search(r"(?i)apply\s+.*coupon", t):
             return True
-        if re.search(r"تطبيق\s+.*كوبون", t):
+        if re.search(r"تطبيق\s+.*(?:كوبون|قسيمة)", t):
             return True
 
-    if re.search(r"(وفر|كوبون|خصم)", t) and re.search(r"\d", t):
+    if re.search(r"(وفر|كوبون|قسيمة|خصم)", t) and re.search(r"\d", t):
         if re.search(r"جنيه|%", t) or re.search(r"(?i)egp", t):
             return True
 
@@ -187,19 +210,20 @@ def _normalize_from_text(text: str) -> str | None:
     """Normalize a single validated coupon string."""
     text = _preclean_coupon_raw(text)
 
-    # Arabic: تطبيق EGP60 كوبون
+    # Arabic: تطبيق EGP60 كوبون / تطبيق 60 جنيه كوبون / تطبيق كوبون 60 جنيه
     m = _RE_AR_TATBIQ_EGP_COUPON.search(text)
     if m:
-        amount = m.group(1).replace(",", "")
+        raw_num = m.group(1) or m.group(2) or m.group(3)
+        amount = raw_num.replace(",", "")
         return f"كوبون إضافي {amount} جنيه"
 
-    # English: Apply EGP60 coupon
-    m = _RE_APPLY_EGP_COUPON.search(text)
+    # English: Apply EGP60 coupon / Save EGP 60 with coupon
+    m = _RE_APPLY_EGP_COUPON.search(text) or _RE_SAVE_EGP_COUPON.search(text)
     if m:
         amount = m.group(1).replace(",", "")
         return f"كوبون إضافي {amount} جنيه"
 
-    # Arabic: كوبون EGP60
+    # Arabic: كوبون EGP60 / قسيمة EGP60
     m = _RE_AR_COUPON_EGP.search(text)
     if m:
         amount = m.group(1).replace(",", "")
@@ -210,7 +234,16 @@ def _normalize_from_text(text: str) -> str | None:
         amount = m.group(1).replace(",", "")
         return f"كوبون خصم {amount} جنيه"
 
-    m = _RE_APPLY_PCT_COUPON.search(text) or _RE_PCT_COUPON.search(text)
+    m = _RE_EGP_OFF_COUPON.search(text)
+    if m:
+        amount = m.group(1).replace(",", "")
+        return f"كوبون إضافي {amount} جنيه"
+
+    m = (
+        _RE_APPLY_PCT_COUPON.search(text)
+        or _RE_SAVE_PCT_COUPON.search(text)
+        or _RE_PCT_COUPON.search(text)
+    )
     if m:
         pct = m.group(1).replace(",", "")
         return f"كوبون خصم {pct}%"
