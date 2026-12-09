@@ -387,6 +387,54 @@ class TestAdaptiveRateLimiter(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(kwargs.get("bypass_cache"), "Monitoring must bypass stale cache")
             self.assertEqual(kwargs.get("profile"), "price_drop")
 
+    async def test_11_restock_skips_alert_when_price_exceeds_10pct_above_published(self):
+        """Restock alert is skipped when current price is >10% above last published price."""
+        db_mock = MagicMock()
+        db_mock.get_price_history_records.return_value = []
+        db_mock.get_price_history_stats.return_value = {"has_data": False}
+        db_mock.get_smart_restock_deal_pct.return_value = 15.0
+        db_mock.get_original_publishing_price.return_value = (1000.0, "1,000 جنيه", "EGP")
+
+        base_product = {
+            "id": 202,
+            "asin": "B000RESTO1",
+            "title": "Restock Test Product",
+            "seller_type": "NEW_AMAZON",
+            "published_price_value": 1000.0,
+            "published_currency": "EGP",
+            "new_availability": "OUT_OF_STOCK",
+            "resale_availability": "OUT_OF_STOCK",
+            "new_last_valid_price": 1000.0,
+        }
+        bulk_history = {("B000RESTO1", "NEW_AMAZON"): {"final_price": 1000.0}}
+
+        # Case 1: +15% above published price (1150 vs 1000) -> no notification
+        item_expensive = MagicMock()
+        item_expensive.raw_listings = [
+            {
+                "merchantInfo": {"id": "A1ZVRGNO5AYLOV", "name": "Amazon.eg"},
+                "price": {"money": {"amount": 1150.0, "currency": "EGP"}},
+                "condition": "New",
+            }
+        ]
+        res_skip = await evaluate_product_price_check(db_mock, base_product, item_expensive, bulk_history)
+        self.assertEqual(res_skip["counts"]["restocks"], 1)
+        self.assertEqual(len(res_skip["notifications"]), 0)
+        self.assertEqual(len(res_skip["seller_state_updates"]), 1)
+
+        # Case 2: +5% above published price (1050 vs 1000) -> notification sent
+        item_ok = MagicMock()
+        item_ok.raw_listings = [
+            {
+                "merchantInfo": {"id": "A1ZVRGNO5AYLOV", "name": "Amazon.eg"},
+                "price": {"money": {"amount": 1050.0, "currency": "EGP"}},
+                "condition": "New",
+            }
+        ]
+        res_send = await evaluate_product_price_check(db_mock, base_product, item_ok, bulk_history)
+        self.assertEqual(res_send["counts"]["restocks"], 1)
+        self.assertEqual(len(res_send["notifications"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -115,6 +115,7 @@ def _get_pm_publish_lock(published_id: int) -> asyncio.Lock:
 
 _MAX_PRODUCTS_PER_MESSAGE = 8
 _TELEGRAM_TEXT_LIMIT = 4000
+_RESTOCK_MAX_INCREASE_PCT = 10.0
 
 
 class AdaptiveSemaphore:
@@ -688,6 +689,36 @@ async def evaluate_product_price_check(
                 }
             )
 
+            orig_val: float | None = None
+            orig_txt: str | None = None
+            orig_curr: str | None = None
+            if product.get("published_price_value") is not None:
+                try:
+                    pv = float(product["published_price_value"])
+                    if pv > 0:
+                        orig_val = pv
+                except (ValueError, TypeError):
+                    pass
+            if orig_val is None and hasattr(db, "get_original_publishing_price"):
+                orig_val, orig_txt, orig_curr = db.get_original_publishing_price(
+                    published_id=product.get("id"), asin=asin
+                )
+
+            base_pub_price = orig_val if (orig_val is not None and orig_val > 0) else effective_prev
+            if base_pub_price and base_pub_price > 0:
+                restock_increase_pct = ((curr_final - base_pub_price) / base_pub_price) * 100.0
+                if restock_increase_pct > _RESTOCK_MAX_INCREASE_PCT:
+                    logger.info(
+                        "PRICE MONITOR → SKIP RESTOCK ALERT asin=%s seller_type=%s current=%.2f published=%.2f increase_pct=%.1f%% max_pct=%.1f%%",
+                        asin,
+                        seller_type,
+                        curr_final,
+                        base_pub_price,
+                        restock_increase_pct,
+                        _RESTOCK_MAX_INCREASE_PCT,
+                    )
+                    continue
+
             stats = db.get_price_history_stats(asin, seller_type=seller_type, current_override_price=curr_final)
             currency = product.get("published_currency") or "EGP"
             deal_threshold_pct = db.get_smart_restock_deal_pct()
@@ -704,9 +735,10 @@ async def evaluate_product_price_check(
                     prod_for_alert["seller_type"] = "NEW_AMAZON"
                 prod_for_alert["current_price_value"] = curr_final
 
-                orig_val, orig_txt, orig_curr = db.get_original_publishing_price(
-                    published_id=product.get("id"), asin=asin
-                )
+                if orig_val is None and hasattr(db, "get_original_publishing_price"):
+                    orig_val, orig_txt, orig_curr = db.get_original_publishing_price(
+                        published_id=product.get("id"), asin=asin
+                    )
                 prod_for_alert["original_published_price_value"] = orig_val
                 prod_for_alert["original_published_price"] = orig_txt
                 if orig_curr:
