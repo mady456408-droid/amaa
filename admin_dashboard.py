@@ -1928,16 +1928,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
             )
         return ConversationHandler.END
 
-    if data == CB_DESTINATIONS:
-        await _safe_edit_message_text(
-            query,
-            await _destinations_menu_text(db),
-            reply_markup=_destinations_keyboard(db),
-            parse_mode="HTML",
-        )
-        return ConversationHandler.END
-
-    if data == CB_DESTINATIONS_LIST:
+    if data in (CB_DESTINATIONS, CB_DESTINATIONS_LIST):
+        await _refresh_placeholder_destination_titles(app, db, force=(data == CB_DESTINATIONS))
         await _safe_edit_message_text(
             query,
             await _destinations_list_text(db),
@@ -1947,13 +1939,18 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
         return ConversationHandler.END
 
     if data == CB_DESTINATIONS_ADD:
+        context.user_data.pop("editing_destination_id", None)
+        context.user_data.pop("destination_title", None)
         await _safe_edit_message_text(
             query,
             "➕ <b>Add Destination</b>\n\n"
-            "Enter the channel name (e.g., LoqtaBGD):",
+            "Forward a post from the destination channel here,\n"
+            "or send the channel chat ID (e.g. <code>-1001234567890</code>).\n\n"
+            "The channel name will be fetched automatically.\n"
+            "/cancel to abort.",
             parse_mode="HTML",
         )
-        return AWAIT_DESTINATION_TITLE
+        return AWAIT_DESTINATION_CHAT_ID
 
     if data.startswith(CB_DESTINATIONS_EDIT):
         destination_id = int(data.replace(CB_DESTINATIONS_EDIT, ""))
@@ -1981,91 +1978,59 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
     if data.startswith(CB_DESTINATIONS_DELETE):
         destination_id = int(data.replace(CB_DESTINATIONS_DELETE, ""))
         if db.delete_destination(destination_id):
-            await _safe_edit_message_text(
-                query,
-                "✅ Destination deleted.",
-                reply_markup=_destinations_keyboard(db),
-                parse_mode="HTML",
-            )
-        else:
-            await _safe_edit_message_text(
-                query,
-                "❌ Failed to delete destination.",
-                reply_markup=_destinations_keyboard(db),
-                parse_mode="HTML",
-            )
+            refresh_runtime_config(app)
+        await _safe_edit_message_text(
+            query,
+            await _destinations_list_text(db),
+            reply_markup=_destinations_keyboard(db),
+            parse_mode="HTML",
+        )
         return ConversationHandler.END
 
     if data.startswith(CB_DESTINATIONS_ENABLE):
         destination_id = int(data.replace(CB_DESTINATIONS_ENABLE, ""))
         if db.update_destination(destination_id, enabled=True):
-            await _safe_edit_message_text(
-                query,
-                "✅ Destination enabled.",
-                reply_markup=_destinations_keyboard(db),
-                parse_mode="HTML",
-            )
-        else:
-            await _safe_edit_message_text(
-                query,
-                "❌ Failed to enable destination.",
-                reply_markup=_destinations_keyboard(db),
-                parse_mode="HTML",
-            )
+            refresh_runtime_config(app)
+        await _safe_edit_message_text(
+            query,
+            await _destinations_list_text(db),
+            reply_markup=_destinations_keyboard(db),
+            parse_mode="HTML",
+        )
         return ConversationHandler.END
 
     if data.startswith(CB_DESTINATIONS_DISABLE):
         destination_id = int(data.replace(CB_DESTINATIONS_DISABLE, ""))
         if db.update_destination(destination_id, enabled=False):
-            await _safe_edit_message_text(
-                query,
-                "✅ Destination disabled.",
-                reply_markup=_destinations_keyboard(db),
-                parse_mode="HTML",
-            )
-        else:
-            await _safe_edit_message_text(
-                query,
-                "❌ Failed to disable destination.",
-                reply_markup=_destinations_keyboard(db),
-                parse_mode="HTML",
-            )
+            refresh_runtime_config(app)
+        await _safe_edit_message_text(
+            query,
+            await _destinations_list_text(db),
+            reply_markup=_destinations_keyboard(db),
+            parse_mode="HTML",
+        )
         return ConversationHandler.END
 
     if data.startswith(CB_DESTINATIONS_UP):
         destination_id = int(data.replace(CB_DESTINATIONS_UP, ""))
-        if db.move_destination_up(destination_id):
-            await _safe_edit_message_text(
-                query,
-                "✅ Destination moved up.",
-                reply_markup=_destinations_keyboard(db),
-                parse_mode="HTML",
-            )
-        else:
-            await _safe_edit_message_text(
-                query,
-                "❌ Cannot move destination up (already at top).",
-                reply_markup=_destinations_keyboard(db),
-                parse_mode="HTML",
-            )
+        db.move_destination_up(destination_id)
+        await _safe_edit_message_text(
+            query,
+            await _destinations_list_text(db),
+            reply_markup=_destinations_keyboard(db),
+            parse_mode="HTML",
+        )
         return ConversationHandler.END
 
     if data.startswith(CB_DESTINATIONS_DOWN):
         destination_id = int(data.replace(CB_DESTINATIONS_DOWN, ""))
-        if db.move_destination_down(destination_id):
-            await _safe_edit_message_text(
-                query,
-                "✅ Destination moved down.",
-                reply_markup=_destinations_keyboard(db),
-                parse_mode="HTML",
-            )
-        else:
-            await _safe_edit_message_text(
-                query,
-                "❌ Cannot move destination down (already at bottom).",
-                reply_markup=_destinations_keyboard(db),
-                parse_mode="HTML",
-            )
+        db.move_destination_down(destination_id)
+        await _safe_edit_message_text(
+            query,
+            await _destinations_list_text(db),
+            reply_markup=_destinations_keyboard(db),
+            parse_mode="HTML",
+        )
         return ConversationHandler.END
 
     if data.startswith(CB_MIN_PRICE_DROP):
@@ -2561,56 +2526,67 @@ async def receive_destination_chat_id(
         return ConversationHandler.END
 
     msg = update.message
-    chat_id_str = (msg.text or "").strip()
-    if not chat_id_str:
-        await msg.reply_text("Chat ID cannot be empty. Try again or /cancel.")
-        return AWAIT_DESTINATION_CHAT_ID
-
-    # Validate chat ID is an integer
-    try:
-        chat_id = int(chat_id_str)
-    except ValueError:
-        await msg.reply_text(
-            "❌ Invalid chat ID.\n\n"
-            "Chat ID must be a number (e.g., -1001234567890).\n\n"
-            "Try again or /cancel.",
-        )
-        return AWAIT_DESTINATION_CHAT_ID
-
-    title = context.user_data.pop("destination_title", "")
-    if not title:
-        await msg.reply_text("Error: Title lost. Please start over.")
+    if not msg:
         return ConversationHandler.END
+
+    title = context.user_data.pop("destination_title", "").strip()
+    chat_id: int | None = None
+
+    if msg.forward_from_chat and msg.forward_from_chat.type in ("channel", "supergroup", "group"):
+        chat_id = msg.forward_from_chat.id
+        if not title:
+            title = (msg.forward_from_chat.title or "").strip()
+    else:
+        chat_id_str = (msg.text or "").strip()
+        if not chat_id_str:
+            await msg.reply_text("Forward a channel post or send a numeric chat ID. /cancel to abort.")
+            return AWAIT_DESTINATION_CHAT_ID
+        match = re.search(r"-?\d+", chat_id_str)
+        if not match:
+            await msg.reply_text(
+                "❌ Invalid chat ID.\n\n"
+                "Forward a channel post or send a numeric ID (e.g., -1001234567890).\n\n"
+                "Try again or /cancel.",
+            )
+            return AWAIT_DESTINATION_CHAT_ID
+        chat_id = int(match.group())
+
+    if not title:
+        resolved = await _resolve_channel_title(context.application, chat_id)
+        title = resolved or f"Channel {chat_id}"
 
     db = _db(context)
 
     # Check if editing or adding
     editing_id = context.user_data.pop("editing_destination_id", None)
     if editing_id:
-        # Update existing destination
         dest = db.get_destination(editing_id)
         if dest:
             db.update_destination(editing_id, title=title, chat_id=chat_id)
+            refresh_runtime_config(context.application)
             await msg.reply_text(
-                "✅ Destination updated.",
+                f"✅ Destination updated: <b>{html.escape(title)}</b>\n\n" + await _destinations_list_text(db),
                 reply_markup=_destinations_keyboard(db),
+                parse_mode="HTML",
             )
         else:
             await msg.reply_text("❌ Destination not found.")
             return ConversationHandler.END
     else:
-        # Add new destination
         try:
             db.add_destination(title, chat_id)
+            refresh_runtime_config(context.application)
             await msg.reply_text(
-                "✅ Destination added.",
+                f"✅ Added destination: <b>{html.escape(title)}</b>\n\n" + await _destinations_list_text(db),
                 reply_markup=_destinations_keyboard(db),
+                parse_mode="HTML",
             )
         except Exception as e:
             if "UNIQUE constraint" in str(e):
                 await msg.reply_text(
                     "❌ Chat ID already exists.\n\n"
                     "Each destination must have a unique chat ID.",
+                    reply_markup=_destinations_keyboard(db),
                 )
                 return ConversationHandler.END
             raise
@@ -2762,20 +2738,36 @@ def _sources_keyboard(db: Database, source_filter: str = "all") -> InlineKeyboar
     return InlineKeyboardMarkup(rows)
 
 
+async def _refresh_placeholder_destination_titles(app, db: Database, *, force: bool = False) -> None:
+    """Populate real channel titles for destinations stored with placeholder IDs."""
+    for dest in db.list_destinations():
+        cid = dest["chat_id"]
+        if force or _is_placeholder_source_name(dest.get("title"), cid):
+            title = await _resolve_channel_title(app, cid)
+            if title and title != dest.get("title"):
+                db.update_destination(dest["id"], title=title)
+
+
 async def _destinations_list_text(db: Database) -> str:
     """Build text for destinations list."""
     destinations = db.list_destinations()
     if not destinations:
         return "📢 <b>Destinations</b>\n\nNo destinations configured."
 
-    lines = ["📢 <b>Destinations</b>\n\n"]
+    enabled_count = sum(1 for d in destinations if d.get("enabled"))
+    disabled_count = len(destinations) - enabled_count
+    lines = [
+        "📢 <b>Destinations</b>\n"
+        f"🟢 Enabled: <b>{enabled_count}</b> | ⏸ Disabled: <b>{disabled_count}</b> | Total: <b>{len(destinations)}</b>\n"
+    ]
     for dest in destinations:
-        status = "✅" if dest["enabled"] else "❌"
+        status = "🟢" if dest["enabled"] else "⏸"
+        title = html.escape(str(dest.get("title") or dest["chat_id"]))
         lines.append(
-            f"{status} <b>{dest['title']}</b>\n"
-            f"   Chat ID: <code>{dest['chat_id']}</code>\n"
-            f"   Order: {dest['sort_order']}\n"
+            f"{status} <b>{title}</b>\n"
+            f"   Chat ID: <code>{dest['chat_id']}</code> | Order: {dest['sort_order']}"
         )
+    lines.append("\nTap a destination name to toggle Enabled/Disabled, or use ⬆⬇ ✏️ 🗑.")
     return "\n".join(lines)
 
 
@@ -2786,33 +2778,30 @@ def _destinations_keyboard(db: Database) -> InlineKeyboardMarkup:
 
     if destinations:
         for dest in destinations:
-            status = "✅" if dest["enabled"] else "❌"
+            status = "🟢" if dest["enabled"] else "⏸"
+            toggle_cb = (
+                f"{CB_DESTINATIONS_DISABLE}{dest['id']}"
+                if dest["enabled"]
+                else f"{CB_DESTINATIONS_ENABLE}{dest['id']}"
+            )
+            title = str(dest.get("title") or dest["chat_id"])
+            if len(title) > 24:
+                title = title[:23] + "…"
             row = [
-                InlineKeyboardButton(
-                    f"{status} {dest['title']}", callback_data=f"view_dest_{dest['id']}"
-                ),
+                InlineKeyboardButton(f"{status} {title}", callback_data=toggle_cb),
                 InlineKeyboardButton("⬆", callback_data=f"{CB_DESTINATIONS_UP}{dest['id']}"),
                 InlineKeyboardButton("⬇", callback_data=f"{CB_DESTINATIONS_DOWN}{dest['id']}"),
+                InlineKeyboardButton("✏️", callback_data=f"{CB_DESTINATIONS_EDIT}{dest['id']}"),
+                InlineKeyboardButton("🗑", callback_data=f"{CB_DESTINATIONS_DELETE}{dest['id']}"),
             ]
             rows.append(row)
-            action_row = [
-                InlineKeyboardButton("✏️", callback_data=f"{CB_DESTINATIONS_EDIT}{dest['id']}"),
-                InlineKeyboardButton(
-                    "🗑", callback_data=f"{CB_DESTINATIONS_DELETE}{dest['id']}"
-                ),
-                InlineKeyboardButton(
-                    "🔓" if not dest["enabled"] else "🔒",
-                    callback_data=(
-                        f"{CB_DESTINATIONS_ENABLE}{dest['id']}"
-                        if not dest["enabled"]
-                        else f"{CB_DESTINATIONS_DISABLE}{dest['id']}"
-                    ),
-                ),
-            ]
-            rows.append(action_row)
 
-    rows.append([InlineKeyboardButton("➕ Add Destination", callback_data=CB_DESTINATIONS_ADD)])
-    rows.append([InlineKeyboardButton("📋 List Destinations", callback_data=CB_DESTINATIONS_LIST)])
+    rows.append(
+        [
+            InlineKeyboardButton("➕ Add Destination", callback_data=CB_DESTINATIONS_ADD),
+            InlineKeyboardButton("🔄 Refresh", callback_data=CB_DESTINATIONS),
+        ]
+    )
     rows.append([InlineKeyboardButton("« Back", callback_data=CB_MAIN)])
 
     return InlineKeyboardMarkup(rows)
@@ -3048,7 +3037,7 @@ def build_admin_handlers() -> list:
             ],
             AWAIT_DESTINATION_CHAT_ID: [
                 MessageHandler(
-                    filters.TEXT & ~filters.COMMAND & admin_filter,
+                    admin_filter & ~filters.COMMAND,
                     receive_destination_chat_id,
                 ),
             ],
