@@ -11,10 +11,13 @@ import asyncio
 import base64
 import json
 import logging
+import math
 import re
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import urlencode
 
@@ -487,19 +490,61 @@ class TokenManager:
         return token, expires_in
 
 
+def _parse_retry_after(header_value: str | None) -> float | None:
+    """Parse HTTP Retry-After (numeric seconds or HTTP-date), bounded to MAX_429_COOLDOWN."""
+    if not header_value or not isinstance(header_value, str):
+        return None
+    raw = header_value.strip()
+    if not raw:
+        return None
+
+    try:
+        val = float(raw)
+        if not math.isfinite(val) or val < 0:
+            return None
+        if val == 0:
+            return 0.0
+        return min(CreatorsRateLimiter.MAX_429_COOLDOWN, val)
+    except ValueError:
+        pass
+
+    try:
+        dt = parsedate_to_datetime(raw)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    delay = (dt - datetime.now(timezone.utc)).total_seconds()
+    if not math.isfinite(delay):
+        return None
+    if delay <= 0:
+        return 0.0
+    return min(CreatorsRateLimiter.MAX_429_COOLDOWN, delay)
+
+
 class CreatorsRateLimiter:
-    """Asyncio-safe limiter: TPS + daily quota + global cooldown."""
+    """Asyncio-safe account-level limiter: shared TPS gate, realtime priority with anti-starvation, daily quota, and 429 backoff."""
+
+    MAX_429_COOLDOWN = 60.0
+    RECOVERY_SUCCESS_THRESHOLD = 3
+    MAX_REALTIME_STREAK = 3
 
     def __init__(
         self,
-        name: str = "REALTIME",
+        name: str = "ACCOUNT",
         *,
         tps: float = CREATORS_API_TPS_LIMIT,
         tpd: int = CREATORS_API_TPD_LIMIT,
+        max_realtime_streak: int = MAX_REALTIME_STREAK,
+        recovery_success_threshold: int = RECOVERY_SUCCESS_THRESHOLD,
     ):
         self.name = name
         self._min_interval = 1.0 / tps if tps > 0 else 0.0
         self._tpd = tpd
+        self._max_realtime_streak = max(1, int(max_realtime_streak))
+        self._recovery_success_threshold = max(1, int(recovery_success_threshold))
         self._lock = asyncio.Lock()
         self._last_request = 0.0
         self._day_key = ""
@@ -508,64 +553,181 @@ class CreatorsRateLimiter:
         self._active_requests = 0
         self._cooldown_until = 0.0
         self._consecutive_429 = 0
+        self._success_streak = 0
+        self._realtime_streak = 0
+        self._rt_waiters: deque[tuple[asyncio.Future[bool], Any]] = deque()
+        self._mon_waiters: deque[tuple[asyncio.Future[bool], Any]] = deque()
+        self._dispatching = False
+
+    def _usable_budget(self) -> int:
+        return max(
+            0,
+            self._tpd - int(self._tpd * CREATORS_API_TPD_RESERVE),
+        )
+
+    def _check_quota_locked(self, db: Any = None) -> None:
+        day_key = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        if day_key != self._day_key:
+            self._day_key = day_key
+            self._day_count = 0
+
+        usable_budget = self._usable_budget()
+        if db is not None and hasattr(db, "get_today_api_requests_count"):
+            used_today = db.get_today_api_requests_count(day_key)
+        else:
+            used_today = self._day_count
+
+        if used_today >= usable_budget:
+            raise CreatorsAPIError(
+                "Daily Creators API quota exceeded",
+                status_code=429,
+            )
+
+    def _prune_cancelled_locked(self) -> None:
+        if self._rt_waiters:
+            self._rt_waiters = deque(
+                (fut, db) for fut, db in self._rt_waiters if not fut.done()
+            )
+        if self._mon_waiters:
+            self._mon_waiters = deque(
+                (fut, db) for fut, db in self._mon_waiters if not fut.done()
+            )
+        self._queue_depth = len(self._rt_waiters) + len(self._mon_waiters)
+
+    def _pop_next_waiter_locked(self) -> tuple[asyncio.Future[bool], bool, Any] | None:
+        self._prune_cancelled_locked()
+        has_rt = bool(self._rt_waiters)
+        has_mon = bool(self._mon_waiters)
+        if not has_rt and not has_mon:
+            return None
+        if has_rt and (not has_mon or self._realtime_streak < self._max_realtime_streak):
+            fut, db = self._rt_waiters.popleft()
+            if has_mon:
+                self._realtime_streak += 1
+            return fut, True, db
+        fut, db = self._mon_waiters.popleft()
+        self._realtime_streak = 0
+        return fut, False, db
+
+    async def _run_dispatcher(self) -> None:
+        current_fut: asyncio.Future[bool] | None = None
+        try:
+            while True:
+                current_fut = None
+                async with self._lock:
+                    self._prune_cancelled_locked()
+                    if not self._rt_waiters and not self._mon_waiters:
+                        self._dispatching = False
+                        return
+
+                    now = time.monotonic()
+                    next_allowed = max(self._last_request + self._min_interval, self._cooldown_until)
+                    delay = next_allowed - now
+
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                    continue
+
+                async with self._lock:
+                    self._prune_cancelled_locked()
+                    if not self._rt_waiters and not self._mon_waiters:
+                        self._dispatching = False
+                        return
+
+                    now = time.monotonic()
+                    next_allowed = max(self._last_request + self._min_interval, self._cooldown_until)
+                    if next_allowed > now:
+                        continue
+
+                    popped = self._pop_next_waiter_locked()
+                    if popped is None:
+                        continue
+                    fut, is_realtime, db = popped
+                    current_fut = fut
+                    self._queue_depth = max(0, self._queue_depth - 1)
+
+                    try:
+                        self._check_quota_locked(db=db)
+                    except CreatorsAPIError as exc:
+                        if not fut.done():
+                            fut.set_exception(exc)
+                        continue
+
+                    self._last_request = now
+                    self._day_count += 1
+                    self._active_requests += 1
+                    cooldown_rem = max(0.0, self._cooldown_until - now)
+                    logger.debug(
+                        "CREATORS RATE LIMIT: name=%s source=%s wait_ms=0.0 active_requests=%s queue_depth=%s cooldown_remaining_ms=%.1f",
+                        self.name,
+                        "REALTIME" if is_realtime else "MONITOR",
+                        self._active_requests,
+                        self._queue_depth,
+                        cooldown_rem * 1000.0,
+                    )
+                    if not fut.done():
+                        fut.set_result(True)
+        except Exception as exc:
+            logger.exception("CREATORS RATE LIMIT DISPATCHER ERROR: %s", exc)
+            async with self._lock:
+                if current_fut is not None and not current_fut.done():
+                    current_fut.set_exception(exc)
+                while self._rt_waiters:
+                    fut, _ = self._rt_waiters.popleft()
+                    if not fut.done():
+                        fut.set_exception(exc)
+                while self._mon_waiters:
+                    fut, _ = self._mon_waiters.popleft()
+                    if not fut.done():
+                        fut.set_exception(exc)
+                self._queue_depth = 0
+                self._dispatching = False
+            raise
 
     async def acquire(self, source: str = "REALTIME", db: Any = None) -> None:
-        wait = 0.0
+        is_realtime = source != "MONITOR"
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[bool] | None = None
+
         async with self._lock:
-            self._queue_depth += 1
-            curr_queue = self._queue_depth
-
-            day_key = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-            if day_key != self._day_key:
-                self._day_key = day_key
-                self._day_count = 0
-
-            usable_budget = max(
-                0,
-                CREATORS_API_TPD_LIMIT - int(CREATORS_API_TPD_LIMIT * CREATORS_API_TPD_RESERVE),
-            )
-
-            if db is not None and hasattr(db, "get_today_api_requests_count"):
-                used_today = db.get_today_api_requests_count(day_key)
-            else:
-                used_today = self._day_count
-
-            if used_today >= usable_budget:
-                self._queue_depth -= 1
-                raise CreatorsAPIError(
-                    "Daily Creators API quota exceeded",
-                    status_code=429,
-                )
+            self._check_quota_locked(db=db)
+            self._prune_cancelled_locked()
 
             now = time.monotonic()
-            base_time = max(now, self._cooldown_until)
-            if self._last_request + self._min_interval <= base_time:
-                target_time = base_time
+            next_allowed = max(self._last_request + self._min_interval, self._cooldown_until)
+            if not self._rt_waiters and not self._mon_waiters and not self._dispatching and now >= next_allowed:
+                self._last_request = now
+                self._day_count += 1
+                self._active_requests += 1
+                if not is_realtime:
+                    self._realtime_streak = 0
+                logger.debug(
+                    "CREATORS RATE LIMIT: name=%s source=%s wait_ms=0.0 active_requests=%s queue_depth=0 cooldown_remaining_ms=0.0",
+                    self.name,
+                    source,
+                    self._active_requests,
+                )
+                return
+
+            fut = loop.create_future()
+            self._queue_depth += 1
+            if is_realtime:
+                self._rt_waiters.append((fut, db))
             else:
-                target_time = self._last_request + self._min_interval
+                self._mon_waiters.append((fut, db))
 
-            wait = max(0.0, target_time - now)
-            self._last_request = target_time
-            self._day_count += 1
-            self._active_requests += 1
+            if not self._dispatching:
+                self._dispatching = True
+                loop.create_task(self._run_dispatcher())
 
-            cooldown_rem = max(0.0, self._cooldown_until - now)
-            logger.debug(
-                "CREATORS RATE LIMIT: name=%s source=%s wait_ms=%.1f active_requests=%s queue_depth=%s cooldown_remaining_ms=%.1f",
-                self.name,
-                source,
-                wait * 1000.0,
-                self._active_requests,
-                curr_queue,
-                cooldown_rem * 1000.0,
-            )
-
-        # Sleep OUTSIDE the lock to prevent blocking callers
-        if wait > 0:
-            await asyncio.sleep(wait)
-
-        async with self._lock:
-            self._queue_depth = max(0, self._queue_depth - 1)
+        try:
+            await fut
+        except BaseException:
+            async with self._lock:
+                if not fut.done():
+                    fut.cancel()
+                    self._queue_depth = max(0, self._queue_depth - 1)
+            raise
 
     async def release_request(self) -> None:
         async with self._lock:
@@ -586,22 +748,25 @@ class CreatorsRateLimiter:
                 )
 
     async def record_429_backoff(self, retry_after: float | None = None) -> float:
-        """Calculate step adaptive cooldown on 429 errors (respect Retry-After if provided, else bounded step backoff)."""
+        """Calculate bounded exponential backoff on 429 errors, respecting Retry-After."""
         async with self._lock:
             self._consecutive_429 += 1
-            if retry_after is not None and retry_after > 0:
-                cooldown = float(retry_after)
+            self._success_streak = 0
+            exp_backoff = min(
+                self.MAX_429_COOLDOWN,
+                2.0 * (2 ** (self._consecutive_429 - 1)),
+            )
+            if (
+                retry_after is not None
+                and isinstance(retry_after, (int, float))
+                and not isinstance(retry_after, bool)
+                and math.isfinite(retry_after)
+                and retry_after > 0
+            ):
+                bounded_ra = min(self.MAX_429_COOLDOWN, float(retry_after))
+                cooldown = min(self.MAX_429_COOLDOWN, max(bounded_ra, exp_backoff))
             else:
-                if self._consecutive_429 == 1:
-                    cooldown = 2.0
-                elif self._consecutive_429 == 2:
-                    cooldown = 5.0
-                elif self._consecutive_429 == 3:
-                    cooldown = 15.0
-                elif self._consecutive_429 == 4:
-                    cooldown = 30.0
-                else:
-                    cooldown = 60.0
+                cooldown = exp_backoff
 
             now = time.monotonic()
             target = now + cooldown
@@ -617,9 +782,14 @@ class CreatorsRateLimiter:
             return cooldown
 
     async def record_success(self) -> None:
-        """Reset consecutive 429 counter on success."""
+        """Reset 429 backoff only after a sustained streak of consecutive successes."""
         async with self._lock:
-            self._consecutive_429 = 0
+            if self._consecutive_429 == 0:
+                return
+            self._success_streak += 1
+            if self._success_streak >= self._recovery_success_threshold:
+                self._consecutive_429 = 0
+                self._success_streak = 0
 
     def get_cooldown_remaining(self) -> float:
         now = time.monotonic()
@@ -1091,11 +1261,9 @@ class CreatorsClient:
     partner_tag: str = CREATORS_PARTNER_TAG
     _http: httpx.AsyncClient | None = field(default=None, repr=False)
     _token_manager: TokenManager | None = field(default=None, repr=False)
-    _shared_limiter: CreatorsRateLimiter = field(default_factory=lambda: CreatorsRateLimiter("CREATORS_SHARED"))
+    _rate_limiter: CreatorsRateLimiter = field(default_factory=lambda: CreatorsRateLimiter("ACCOUNT"))
 
     def __post_init__(self) -> None:
-        self._realtime_limiter = self._shared_limiter
-        self._monitoring_limiter = self._shared_limiter
         if self._token_manager is None:
             self._token_manager = TokenManager(
                 self.credential_id,
@@ -1106,7 +1274,15 @@ class CreatorsClient:
 
     @property
     def rate_limiter(self) -> CreatorsRateLimiter:
-        return self._shared_limiter
+        return self._rate_limiter
+
+    @property
+    def _realtime_limiter(self) -> CreatorsRateLimiter:
+        return self._rate_limiter
+
+    @property
+    def _monitoring_limiter(self) -> CreatorsRateLimiter:
+        return self._rate_limiter
 
     async def close(self) -> None:
         if self._http:
@@ -1114,13 +1290,13 @@ class CreatorsClient:
             self._http = None
 
     async def record_monitoring_cooldown(self, duration: float) -> None:
-        await self._monitoring_limiter.record_cooldown(duration)
+        await self._rate_limiter.record_cooldown(duration)
 
     async def record_monitoring_success(self) -> None:
-        await self._monitoring_limiter.record_success()
+        await self._rate_limiter.record_success()
 
     def get_monitoring_cooldown_remaining(self) -> float:
-        return self._monitoring_limiter.get_cooldown_remaining()
+        return self._rate_limiter.get_cooldown_remaining()
 
     def _client(self) -> httpx.AsyncClient:
         if self._http is None:
@@ -1184,7 +1360,7 @@ class CreatorsClient:
             missing = list(normalized_asins)
 
         source_label = "MONITOR" if profile == "price_drop" else "REALTIME"
-        limiter = self._monitoring_limiter if profile == "price_drop" else self._realtime_limiter
+        limiter = self._rate_limiter
 
         for i in range(0, len(missing), 10):
             batch = missing[i : i + 10]
@@ -1213,7 +1389,7 @@ class CreatorsClient:
         source: str = "REALTIME",
         db: Any = None,
     ) -> dict[str, NormalizedItem]:
-        target_limiter = limiter or self._realtime_limiter
+        target_limiter = limiter or self._rate_limiter
         await target_limiter.acquire(source=source, db=db)
         today_key = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         try:
@@ -1271,12 +1447,7 @@ class CreatorsClient:
 
             if resp.status_code == 429:
                 retry_after_hdr = resp.headers.get("retry-after") or resp.headers.get("Retry-After")
-                retry_after_val: float | None = None
-                if retry_after_hdr:
-                    try:
-                        retry_after_val = float(retry_after_hdr)
-                    except ValueError:
-                        pass
+                retry_after_val = _parse_retry_after(retry_after_hdr)
 
                 if target_limiter is not None:
                     await target_limiter.record_429_backoff(retry_after_val)
@@ -1289,7 +1460,7 @@ class CreatorsClient:
                 )
             if resp.status_code >= 500:
                 raise CreatorsAPIError(
-                    "Server error HTTP {resp.status_code}",
+                    f"Server error HTTP {resp.status_code}",
                     status_code=resp.status_code,
                     response_body=response_text[:_RESPONSE_BODY_LOG_LIMIT],
                 )
@@ -1315,6 +1486,9 @@ class CreatorsClient:
                     "Malformed JSON response",
                     response_body=response_text[:_RESPONSE_BODY_LOG_LIMIT],
                 ) from exc
+
+            if resp.status_code == 200 and target_limiter is not None:
+                await target_limiter.record_success()
 
             if data.get("errors"):
                 logger.warning("CREATORS API partial errors: %s", data["errors"])

@@ -1422,8 +1422,10 @@ async def _run_price_check_impl(application: Any, admin_chat_id: int | str | Non
 
     # Pipeline HTTP requests above TPS so response latency overlaps with rate-limiter spacing.
     # CreatorsRateLimiter remains authoritative for outbound TPS spacing.
-    max_conc = max(4, min(8, int(CREATORS_API_TPS_LIMIT * 2)))
-    initial_conc = min(max_conc, 4)
+    # Keep monitoring concurrency aligned with the account TPS limit so multiple
+    # batches do not compete simultaneously against a 1 TPS ceiling.
+    max_conc = 1 if CREATORS_API_TPS_LIMIT <= 1.0 else max(1, min(4, int(CREATORS_API_TPS_LIMIT)))
+    initial_conc = 1 if max_conc == 1 else min(max_conc, 2)
     batch_semaphore = AdaptiveSemaphore(initial=initial_conc, min_limit=1, max_limit=max_conc, recovery_threshold=3)
 
     logger.info(
@@ -1519,7 +1521,7 @@ async def _run_price_check_impl(application: Any, admin_chat_id: int | str | Non
                         async with _metrics_lock:
                             count_429 += 1
                         retry_after = getattr(exc, "retry_after", None)
-                        limiter = getattr(client, "_monitoring_limiter", None) or getattr(client, "rate_limiter", None)
+                        limiter = getattr(client, "rate_limiter", None) or getattr(client, "_monitoring_limiter", None)
                         rem = 0.0
                         if limiter and hasattr(limiter, "get_cooldown_remaining"):
                             try:
@@ -1534,6 +1536,7 @@ async def _run_price_check_impl(application: Any, admin_chat_id: int | str | Non
                         if attempt < max_attempts:
                             async with _metrics_lock:
                                 retry_count += 1
+                            await batch_semaphore.record_429()
                             logger.warning(
                                 "PRICE MONITOR → API RATE LIMITED batch=%s/%s retry=%s cooldown=%.1fs",
                                 batch_index + 1,

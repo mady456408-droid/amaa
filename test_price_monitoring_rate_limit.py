@@ -8,6 +8,9 @@ import asyncio
 import random
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
+import math
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from creators_api import (
@@ -15,6 +18,7 @@ from creators_api import (
     CreatorsClient,
     CreatorsRateLimiter,
     NormalizedItem,
+    _parse_retry_after,
 )
 from price_monitoring import AdaptiveSemaphore, evaluate_product_price_check
 
@@ -159,22 +163,32 @@ class TestAdaptiveRateLimiter(unittest.IsolatedAsyncioTestCase):
             await sem.record_success()
         self.assertEqual(sem.concurrency, 4)
 
-    async def test_6_realtime_requests_remain_completely_unaffected(self):
-        """Test that realtime requests (draft profile/manual/republish) bypass monitoring cooldown."""
+    async def test_6_realtime_and_monitoring_share_account_limiter_with_priority(self):
+        """Test that realtime and monitoring share one account limiter and realtime gets priority."""
         client = CreatorsClient()
-        # Set large cooldown on monitoring limiter
-        await client._monitoring_limiter.record_cooldown(10.0)
+        self.assertIs(client._realtime_limiter, client._monitoring_limiter)
+        self.assertIs(client.rate_limiter, client._monitoring_limiter)
 
-        self.assertGreater(client._monitoring_limiter.get_cooldown_remaining(), 5.0)
-        self.assertEqual(client._realtime_limiter.get_cooldown_remaining(), 0.0)
+        limiter = CreatorsRateLimiter("SHARED", tps=20.0, max_realtime_streak=2)
+        order: list[str] = []
 
-        # Acquire realtime limiter — should not wait for 10s cooldown
-        t0 = time.monotonic()
-        await client._realtime_limiter.acquire(source="REALTIME")
-        t_elapsed = time.monotonic() - t0
-        await client._realtime_limiter.release_request()
+        async def acquire_and_record(tag: str, source: str):
+            await limiter.acquire(source=source)
+            order.append(tag)
+            await limiter.release_request()
 
-        self.assertLess(t_elapsed, 0.5, "Realtime requests must not be delayed by monitoring cooldown")
+        # First call takes the immediate fast-path slot
+        await acquire_and_record("M0", "MONITOR")
+        # Queue 2 monitoring requests, then 1 realtime request before the next slot
+        m1 = asyncio.create_task(acquire_and_record("M1", "MONITOR"))
+        m2 = asyncio.create_task(acquire_and_record("M2", "MONITOR"))
+        await asyncio.sleep(0.005)
+        r1 = asyncio.create_task(acquire_and_record("R1", "REALTIME"))
+
+        await asyncio.gather(m1, m2, r1)
+        self.assertEqual(order[0], "M0")
+        self.assertEqual(order[1], "R1", "Realtime request must jump ahead of queued monitoring requests")
+        self.assertEqual(set(order), {"M0", "R1", "M1", "M2"})
 
     async def test_7_unknown_state_preserved_only_for_permanently_failed_batches(self):
         """Test that evaluate_product_price_check preserves UNKNOWN state on genuinely failed batch."""
@@ -434,6 +448,246 @@ class TestAdaptiveRateLimiter(unittest.IsolatedAsyncioTestCase):
         res_send = await evaluate_product_price_check(db_mock, base_product, item_ok, bulk_history)
         self.assertEqual(res_send["counts"]["restocks"], 1)
         self.assertEqual(len(res_send["notifications"]), 1)
+
+    async def test_12_realtime_and_monitoring_share_one_tps_gate(self):
+        """Concurrent realtime and monitoring requests must respect the shared TPS spacing."""
+        limiter = CreatorsRateLimiter("SHARED_TPS", tps=20.0)  # 50ms min interval
+        timestamps: list[float] = []
+
+        async def call(source: str):
+            await limiter.acquire(source=source)
+            timestamps.append(time.monotonic())
+            await limiter.release_request()
+
+        await asyncio.gather(
+            call("MONITOR"),
+            call("REALTIME"),
+            call("MONITOR"),
+            call("REALTIME"),
+            call("MONITOR"),
+        )
+        timestamps.sort()
+        for i in range(len(timestamps) - 1):
+            self.assertGreaterEqual(
+                timestamps[i + 1] - timestamps[i],
+                0.04,
+                "Concurrent requests exceeded shared TPS start rate",
+            )
+
+    async def test_13_realtime_priority_without_monitoring_starvation(self):
+        """Continuous realtime traffic must yield to monitoring after max_realtime_streak."""
+        limiter = CreatorsRateLimiter("FAIR", tps=25.0, max_realtime_streak=2)
+        order: list[str] = []
+
+        async def call(tag: str, source: str):
+            await limiter.acquire(source=source)
+            order.append(tag)
+            await limiter.release_request()
+
+        # Occupy initial slot
+        await call("INIT", "MONITOR")
+
+        # Enqueue 1 monitoring request and 4 realtime requests
+        mon_task = asyncio.create_task(call("M1", "MONITOR"))
+        await asyncio.sleep(0.002)
+        rt_tasks = [
+            asyncio.create_task(call(f"R{i}", "REALTIME"))
+            for i in range(1, 5)
+        ]
+        await asyncio.gather(mon_task, *rt_tasks)
+
+        # M1 must run after at most 2 consecutive realtime requests (no starvation)
+        m_idx = order.index("M1")
+        self.assertLessEqual(m_idx, 3, f"Monitoring starved under realtime load: order={order}")
+
+    async def test_14_429_not_erased_by_single_success_and_recovers_after_streak(self):
+        """A single success must not reset _consecutive_429; recovery requires sustained successes."""
+        limiter = CreatorsRateLimiter("RECOVERY", tps=100.0, recovery_success_threshold=3)
+
+        c1 = await limiter.record_429_backoff()
+        self.assertEqual(c1, 2.0)
+        self.assertEqual(limiter._consecutive_429, 1)
+
+        # 1st and 2nd successes must NOT erase 429 history
+        await limiter.record_success()
+        self.assertEqual(limiter._consecutive_429, 1)
+        await limiter.record_success()
+        self.assertEqual(limiter._consecutive_429, 1)
+
+        # Another 429 escalates to 4.0s and resets success streak
+        c2 = await limiter.record_429_backoff()
+        self.assertEqual(c2, 4.0)
+        self.assertEqual(limiter._consecutive_429, 2)
+
+        # Full recovery after 3 consecutive successes
+        await limiter.record_success()
+        await limiter.record_success()
+        self.assertEqual(limiter._consecutive_429, 2)
+        await limiter.record_success()
+        self.assertEqual(limiter._consecutive_429, 0)
+
+    async def test_15_exponential_backoff_max_cap_and_retry_after(self):
+        """Exponential backoff is capped at MAX_429_COOLDOWN and respects Retry-After."""
+        limiter = CreatorsRateLimiter("BACKOFF", tps=100.0)
+        cooldowns = [await limiter.record_429_backoff() for _ in range(7)]
+        self.assertEqual(cooldowns, [2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0])
+
+        limiter_ra = CreatorsRateLimiter("RETRY_AFTER", tps=100.0)
+        ra_cooldown = await limiter_ra.record_429_backoff(retry_after=9.5)
+        self.assertEqual(ra_cooldown, 9.5)
+        self.assertGreater(limiter_ra.get_cooldown_remaining(), 8.0)
+
+    async def test_16_monitoring_uses_single_concurrency_when_tps_le_1(self):
+        """When CREATORS_API_TPS_LIMIT <= 1.0, monitoring schedules batches with concurrency=1."""
+        from price_monitoring import run_price_check
+
+        app = MagicMock()
+        db_mock = MagicMock()
+        app.bot_data = {"db": db_mock, "price_monitoring_paused": False}
+        db_mock.get_today_api_requests_count.return_value = 0
+        db_mock.get_monitored_products.return_value = [
+            {"id": i, "asin": f"B00000000{i}", "title": f"P{i}"}
+            for i in range(3)
+        ]
+
+        mock_client = MagicMock()
+        mock_client.get_items = AsyncMock(return_value={})
+        mock_client.get_monitoring_cooldown_remaining.return_value = 0.0
+        mock_client.record_monitoring_success = AsyncMock()
+
+        with patch("price_monitoring.CREATORS_API_TPS_LIMIT", 0.8), \
+             patch("price_monitoring.get_creators_client", return_value=mock_client), \
+             patch("price_monitoring.creators_api_configured", return_value=True), \
+             patch("price_monitoring.AdaptiveSemaphore") as mock_sem_cls:
+            sem_instance = MagicMock()
+            sem_instance.concurrency = 1
+            sem_instance.__aenter__ = AsyncMock(return_value=None)
+            sem_instance.__aexit__ = AsyncMock(return_value=False)
+            sem_instance.record_success = AsyncMock()
+            mock_sem_cls.return_value = sem_instance
+
+            await run_price_check(app, admin_chat_id=None)
+
+            mock_sem_cls.assert_called_once()
+            _, kw = mock_sem_cls.call_args
+            self.assertEqual(kw["initial"], 1)
+            self.assertEqual(kw["max_limit"], 1)
+
+    async def test_17_retry_after_parsing_numeric_http_date_and_edge_cases(self):
+        """Retry-After supports numeric & HTTP-date, rejects NaN/inf/negative/invalid, and caps at MAX_429_COOLDOWN."""
+        self.assertEqual(_parse_retry_after("5"), 5.0)
+        self.assertEqual(_parse_retry_after("2.5"), 2.5)
+        self.assertEqual(_parse_retry_after("0"), 0.0)
+        self.assertEqual(_parse_retry_after("9999"), CreatorsRateLimiter.MAX_429_COOLDOWN)
+
+        # Future HTTP-date
+        future_dt = datetime.now(timezone.utc) + timedelta(seconds=12)
+        parsed_future = _parse_retry_after(format_datetime(future_dt, usegmt=True))
+        self.assertIsNotNone(parsed_future)
+        self.assertGreater(parsed_future, 8.0)
+        self.assertLessEqual(parsed_future, 13.0)
+
+        # Excessively far future HTTP-date is capped at MAX_429_COOLDOWN
+        far_dt = datetime.now(timezone.utc) + timedelta(hours=2)
+        self.assertEqual(
+            _parse_retry_after(format_datetime(far_dt, usegmt=True)),
+            CreatorsRateLimiter.MAX_429_COOLDOWN,
+        )
+
+        # Past HTTP-date -> expired (0.0)
+        past_dt = datetime.now(timezone.utc) - timedelta(seconds=30)
+        self.assertEqual(_parse_retry_after(format_datetime(past_dt, usegmt=True)), 0.0)
+
+        # Invalid, negative, NaN, and +/-inf values
+        for bad in (None, "", "   ", "not-a-date", "-3", "nan", "inf", "-inf"):
+            self.assertIsNone(_parse_retry_after(bad), f"Expected None for {bad!r}")
+
+        # Limiter never wedges on NaN/inf/excessive Retry-After
+        limiter = CreatorsRateLimiter("RA_EDGE", tps=100.0)
+        self.assertEqual(await limiter.record_429_backoff(float("nan")), 2.0)
+        self.assertEqual(await limiter.record_429_backoff(float("inf")), 4.0)
+        self.assertEqual(await limiter.record_429_backoff(500.0), CreatorsRateLimiter.MAX_429_COOLDOWN)
+        self.assertTrue(math.isfinite(limiter.get_cooldown_remaining()))
+
+    async def test_18_middle_queue_cancellation_preserves_fifo_and_queue_depth(self):
+        """Cancelling middle waiters in both queues preserves FIFO order, accurate _queue_depth, and stops dispatcher."""
+        limiter = CreatorsRateLimiter("CANCEL", tps=25.0)  # 40ms interval
+        granted: list[str] = []
+
+        async def worker(tag: str, source: str):
+            await limiter.acquire(source=source)
+            granted.append(tag)
+            await limiter.release_request()
+
+        # Occupy initial fast-path slot
+        await worker("INIT", "REALTIME")
+
+        r1 = asyncio.create_task(worker("R1", "REALTIME"))
+        r2 = asyncio.create_task(worker("R2", "REALTIME"))
+        r3 = asyncio.create_task(worker("R3", "REALTIME"))
+        m1 = asyncio.create_task(worker("M1", "MONITOR"))
+        m2 = asyncio.create_task(worker("M2", "MONITOR"))
+        m3 = asyncio.create_task(worker("M3", "MONITOR"))
+
+        await asyncio.sleep(0.005)
+        r2.cancel()
+        m2.cancel()
+
+        results = await asyncio.gather(r1, r2, r3, m1, m2, m3, return_exceptions=True)
+        self.assertIsInstance(results[1], asyncio.CancelledError)
+        self.assertIsInstance(results[4], asyncio.CancelledError)
+        self.assertEqual(granted, ["INIT", "R1", "R3", "M1", "M3"])
+        self.assertEqual(limiter._queue_depth, 0)
+        self.assertFalse(limiter._dispatching)
+
+    async def test_19_dispatcher_unexpected_exception_fails_waiters_and_recovers(self):
+        """Unexpected errors in _run_dispatcher fail queued futures cleanly and allow subsequent requests."""
+        limiter = CreatorsRateLimiter("ERR", tps=20.0)
+        await limiter.acquire(source="REALTIME")
+        await limiter.release_request()
+
+        orig_check = limiter._check_quota_locked
+        fail_next = False
+
+        def flaky_check(db=None):
+            if fail_next:
+                raise RuntimeError("injected quota check failure")
+            return orig_check(db=db)
+
+        with patch.object(limiter, "_check_quota_locked", side_effect=flaky_check):
+            t1 = asyncio.create_task(limiter.acquire(source="REALTIME"))
+            t2 = asyncio.create_task(limiter.acquire(source="MONITOR"))
+            await asyncio.sleep(0.005)
+            fail_next = True
+
+            res1, res2 = await asyncio.gather(t1, t2, return_exceptions=True)
+            self.assertIsInstance(res1, RuntimeError)
+            self.assertIsInstance(res2, RuntimeError)
+            self.assertFalse(limiter._dispatching)
+            self.assertEqual(limiter._queue_depth, 0)
+
+            # Subsequent request recovers and starts a fresh dispatcher cleanly
+            fail_next = False
+            await limiter.acquire(source="REALTIME")
+            await limiter.release_request()
+
+    async def test_20_cooldown_extended_while_dispatcher_sleeping(self):
+        """Extending cooldown while dispatcher is sleeping delays queued waiters until extended cooldown expires."""
+        limiter = CreatorsRateLimiter("EXTEND_CD", tps=20.0)  # 50ms interval
+        await limiter.acquire(source="MONITOR")
+        await limiter.release_request()
+
+        t0 = time.monotonic()
+        waiter_task = asyncio.create_task(limiter.acquire(source="MONITOR"))
+        await asyncio.sleep(0.01)
+
+        # Extend cooldown while dispatcher is sleeping
+        await limiter.record_cooldown(0.22)
+        await waiter_task
+        elapsed = time.monotonic() - t0
+        await limiter.release_request()
+
+        self.assertGreaterEqual(elapsed, 0.20)
 
 
 if __name__ == "__main__":
