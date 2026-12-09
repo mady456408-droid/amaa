@@ -91,10 +91,27 @@ async def _on_new_message(event, application) -> None:
     chat_id = _normalize_channel_id(event.chat_id)
     message_id = message.id
 
+    chat = getattr(event, "chat", None)
+    chat_name = (getattr(chat, "title", None) or getattr(chat, "username", None) or "").strip()
+    if not chat_name:
+        db = application.bot_data.get("db")
+        if db is not None and hasattr(db, "get_source_by_channel_id"):
+            src = db.get_source_by_channel_id(chat_id)
+            if src:
+                chat_name = (src.get("channel_name") or "").strip()
+    chat_label = chat_name or "unknown"
+
+    raw_preview = (getattr(message, "raw_text", None) or getattr(message, "message", None) or "").strip()
+    preview = " ".join(raw_preview.split())
+    if len(preview) > 120:
+        preview = preview[:117] + "..."
+
     logger.info(
-        "MESSAGE RECEIVED chat_id=%s message_id=%s",
+        "MESSAGE RECEIVED chat_id=%s chat_name=%r message_id=%s text=%r",
         chat_id,
+        chat_label,
         message_id,
+        preview,
     )
 
     if not application.bot_data.get("ready"):
@@ -118,7 +135,7 @@ async def _on_new_message(event, application) -> None:
 
     queued = telethon_message_to_queued(message, event.chat_id)
     if not queued.urls:
-        logger.info("No URL in post %s — ignoring", message_id)
+        logger.info("No URL in post %s from %s (%s) — ignoring", message_id, chat_label, chat_id)
         return
 
     queue: asyncio.Queue = application.bot_data["queue"]
