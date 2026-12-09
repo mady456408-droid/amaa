@@ -30,7 +30,7 @@ try:
 except Exception:
     pass
 
-from config import REDIRECT_TIMEOUT_SEC, USER_AGENT
+from config import REDIRECT_PROXY_URL, REDIRECT_TIMEOUT_SEC, USER_AGENT
 from promotion_handler import (
     extract_promotion_id,
     is_promotion_url,
@@ -58,15 +58,77 @@ ASIN_STRICT_PATTERN = re.compile(r"^[A-Z0-9]{10}$", re.I)
 _http_client: httpx.AsyncClient | None = None
 
 
+def _get_redirect_proxy_url() -> str | None:
+    proxy = (REDIRECT_PROXY_URL or "").strip()
+    return proxy or None
+
+
+def _parse_playwright_proxy(proxy_url: str | None) -> dict[str, str] | None:
+    """Convert an HTTP(S)/SOCKS proxy URL into Playwright's proxy dict."""
+    if not proxy_url:
+        return None
+    parsed = urlparse(proxy_url)
+    if not parsed.scheme or not parsed.hostname:
+        return None
+    server = f"{parsed.scheme}://{parsed.hostname}"
+    if parsed.port:
+        server = f"{server}:{parsed.port}"
+    proxy_cfg: dict[str, str] = {"server": server}
+    if parsed.username:
+        proxy_cfg["username"] = parsed.username
+    if parsed.password:
+        proxy_cfg["password"] = parsed.password
+    return proxy_cfg
+
+
+class _ScopedCookies(httpx.Cookies):
+    """Route cookie reads/writes to a per-resolution ContextVar jar when active."""
+
+    def __init__(self) -> None:
+        super().__init__()
+
+    @property
+    def jar(self):
+        scoped = _resolution_cookies_ctx.get()
+        return scoped.jar if scoped is not None else self.__dict__["_fallback_jar"]
+
+    @jar.setter
+    def jar(self, value) -> None:
+        self.__dict__["_fallback_jar"] = value
+
+    def extract_cookies(self, response: httpx.Response) -> None:
+        scoped = _resolution_cookies_ctx.get()
+        if scoped is not None:
+            scoped.extract_cookies(response)
+            return
+        super().extract_cookies(response)
+
+    def set_cookie_header(self, request: httpx.Request) -> None:
+        scoped = _resolution_cookies_ctx.get()
+        if scoped is not None:
+            scoped.set_cookie_header(request)
+            return
+        super().set_cookie_header(request)
+
+
 async def init_http_client() -> None:
     global _http_client
     if _http_client is None:
-        _http_client = httpx.AsyncClient(
-            follow_redirects=True,
-            timeout=httpx.Timeout(REDIRECT_TIMEOUT_SEC, connect=5.0),
-            headers={"User-Agent": USER_AGENT},
-        )
-        logger.info("HTTP redirect client ready")
+        proxy_url = _get_redirect_proxy_url()
+        client_kwargs: dict[str, Any] = {
+            "follow_redirects": True,
+            "timeout": httpx.Timeout(REDIRECT_TIMEOUT_SEC, connect=5.0),
+            "cookies": _ScopedCookies(),
+            "headers": {
+                "User-Agent": USER_AGENT,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9,ar;q=0.8",
+            },
+        }
+        if proxy_url:
+            client_kwargs["proxy"] = proxy_url
+        _http_client = httpx.AsyncClient(**client_kwargs)
+        logger.info("HTTP redirect client ready (proxy=%s)", "enabled" if proxy_url else "disabled")
 
 
 async def close_http_client() -> None:
@@ -100,6 +162,16 @@ def extract_all_urls_from_text(text: str) -> list[str]:
     return urls
 
 
+def _slice_utf16(text: str, offset: int, length: int) -> str:
+    """Slice `text` using Telegram's UTF-16 code-unit offset and length."""
+    if not text or offset < 0 or length <= 0:
+        return ""
+    encoded = text.encode("utf-16-le")
+    start = offset * 2
+    end = (offset + length) * 2
+    return encoded[start:end].decode("utf-16-le", errors="ignore")
+
+
 def extract_all_urls_from_message(msg: Message) -> list[str]:
     """All URLs from plain text, caption, and Telegram entities."""
     precomputed = getattr(msg, "urls", None)
@@ -113,7 +185,7 @@ def extract_all_urls_from_message(msg: Message) -> list[str]:
     entities = msg.entities or msg.caption_entities or []
     for ent in entities:
         if ent.type == MessageEntityType.URL and text:
-            url = _normalize_url(text[ent.offset : ent.offset + ent.length])
+            url = _normalize_url(_slice_utf16(text, ent.offset, ent.length))
             key = url.lower()
             if key and key not in seen:
                 seen.add(key)
@@ -266,6 +338,8 @@ _SHORTENER_HOSTS = frozenset({
     "cutt.ly",
     "is.gd",
     "rb.gy",
+    "sal7.ly",
+    "www.sal7.ly",
 })
 
 _UNSAFE_HOSTNAMES = frozenset({
@@ -303,11 +377,19 @@ _META_REFRESH_RE = re.compile(
     re.IGNORECASE,
 )
 
-_active_browser_ctx: contextvars.ContextVar[Any] = contextvars.ContextVar(
-    "_active_browser_ctx", default=None
+@dataclass
+class _RedirectAttemptMeta:
+    method: str = "http_redirect"
+    http_status: int | None = None
+    browser_attempted: bool = False
+    browser_mgr: Any = None
+
+
+_redirect_meta_ctx: contextvars.ContextVar[_RedirectAttemptMeta | None] = contextvars.ContextVar(
+    "_redirect_meta_ctx", default=None
 )
-_last_resolution_method_ctx: contextvars.ContextVar[str] = contextvars.ContextVar(
-    "_last_resolution_method_ctx", default="unknown"
+_resolution_cookies_ctx: contextvars.ContextVar[httpx.Cookies | None] = contextvars.ContextVar(
+    "_resolution_cookies_ctx", default=None
 )
 
 
@@ -381,6 +463,7 @@ class ResolvedDestination:
     asin: str | None = None
     product_resolution: ResolvedProductInput | None = None
     error_reason: str | None = None
+    http_status: int | None = None
 
 
 def _redact_url_for_log(url: str | None) -> str:
@@ -629,7 +712,18 @@ async def _resolve_via_browser(url: str, browser_mgr: Any) -> str | None:
 
     context = None
     try:
-        context = await browser_mgr._browser.new_context(user_agent=USER_AGENT)
+        context_kwargs: dict[str, Any] = {"user_agent": USER_AGENT}
+        pw_proxy = _parse_playwright_proxy(_get_redirect_proxy_url())
+        if pw_proxy:
+            context_kwargs["proxy"] = pw_proxy
+        try:
+            context = await browser_mgr._browser.new_context(**context_kwargs)
+        except Exception:
+            if "proxy" in context_kwargs:
+                context_kwargs.pop("proxy", None)
+                context = await browser_mgr._browser.new_context(**context_kwargs)
+            else:
+                raise
         page = await context.new_page()
         response = await page.goto(
             url,
@@ -681,9 +775,13 @@ async def resolve_redirect(url: str) -> str:
        (e.g. HTTP 403 Cloudflare protection on short-link services like 3rrood.com).
     """
     normalized = normalize_input_url(url)
+    meta = _redirect_meta_ctx.get()
+    if meta is None:
+        meta = _RedirectAttemptMeta()
 
     if is_direct_amazon_url(normalized):
-        _last_resolution_method_ctx.set("direct")
+        meta.method = "direct"
+        meta.http_status = None
         return normalized
 
     if _http_client is None:
@@ -695,167 +793,173 @@ async def resolve_redirect(url: str) -> str:
     current_url = normalized
     method_used = "http_head"
     http_error: Exception | None = None
-    last_http_status: int | None = None
+    meta.http_status = None
 
-    for hop in range(MAX_REDIRECT_HOPS + 1):
-        if hop > 0 and is_direct_amazon_url(current_url):
-            _last_resolution_method_ctx.set(method_used)
-            return current_url
+    token_cookies = _resolution_cookies_ctx.set(httpx.Cookies())
+    try:
+        for hop in range(MAX_REDIRECT_HOPS + 1):
+            if hop > 0 and is_direct_amazon_url(current_url):
+                meta.method = method_used
+                return current_url
 
-        # 1. Try HEAD request first
-        head_resp = None
-        try:
+            meta.http_status = None
+
+            # 1. Try HEAD request first
+            head_resp = None
             try:
-                head_resp = await _http_client.head(current_url, follow_redirects=False)
-            except TypeError:
-                head_resp = await _http_client.head(current_url)
-        except httpx.TooManyRedirects as exc:
-            raise RedirectLimitExceededError(
-                f"Too many redirects while resolving {_redact_url_for_log(normalized)}"
-            ) from exc
-        except httpx.TimeoutException as exc:
-            http_error = RedirectTimeoutError(
-                f"Timeout during HEAD request for {_redact_url_for_log(current_url)}: {exc}"
-            )
-        except httpx.HTTPError as exc:
-            http_error = RedirectResolutionError(
-                f"HTTP error during HEAD request for {_redact_url_for_log(current_url)}: {exc}"
-            )
-
-        if head_resp is not None:
-            last_http_status = head_resp.status_code
-            headers = getattr(head_resp, "headers", None) or {}
-            loc = headers.get("location") if hasattr(headers, "get") else None
-
-            if head_resp.status_code in (301, 302, 303, 307, 308) and loc:
-                next_url = urljoin(current_url, loc.strip())
-                safe, reason = check_destination_safety(next_url)
-                if not safe:
-                    raise UnsafeDestinationError(f"Unsafe redirect destination: {reason}")
-                if next_url in visited:
-                    raise RedirectLoopError(
-                        f"Redirect loop detected at {_redact_url_for_log(next_url)}"
-                    )
-                if hop + 1 > MAX_REDIRECT_HOPS:
-                    raise RedirectLimitExceededError(
-                        f"Exceeded maximum redirect hops ({MAX_REDIRECT_HOPS})"
-                    )
-                visited.add(next_url)
-                current_url = next_url
-                method_used = "http_head"
-                continue
-
-            if head_resp.status_code < 400:
-                resolved = _validate_redirect_history(
-                    current_url, head_resp, visited, max_redirects=MAX_REDIRECT_HOPS - hop
+                try:
+                    head_resp = await _http_client.head(current_url, follow_redirects=False)
+                except TypeError:
+                    head_resp = await _http_client.head(current_url)
+            except httpx.TooManyRedirects as exc:
+                raise RedirectLimitExceededError(
+                    f"Too many redirects while resolving {_redact_url_for_log(normalized)}"
+                ) from exc
+            except httpx.TimeoutException as exc:
+                http_error = RedirectTimeoutError(
+                    f"Timeout during HEAD request for {_redact_url_for_log(current_url)}: {exc}"
                 )
-                if resolved != current_url or is_direct_amazon_url(resolved):
-                    _last_resolution_method_ctx.set("http_head")
-                    logger.debug("RESOLVER SUCCESS (HEAD) final_url=%s", _redact_url_for_log(resolved))
-                    return resolved
-
-        # 2. Fallback to GET request (many shorteners block HEAD or use meta-refresh)
-        logger.debug("RESOLVER FALLBACK TO GET url=%s", _redact_url_for_log(current_url))
-        get_resp = None
-        try:
-            try:
-                get_resp = await _http_client.get(current_url, follow_redirects=False)
-            except TypeError:
-                get_resp = await _http_client.get(current_url)
-        except httpx.TooManyRedirects as exc:
-            raise RedirectLimitExceededError(
-                f"Too many redirects while resolving {_redact_url_for_log(normalized)}"
-            ) from exc
-        except httpx.TimeoutException as exc:
-            http_error = RedirectTimeoutError(
-                f"Timeout during GET request for {_redact_url_for_log(current_url)}: {exc}"
-            )
-            break
-        except httpx.HTTPError as exc:
-            http_error = RedirectResolutionError(
-                f"HTTP error during GET request for {_redact_url_for_log(current_url)}: {exc}"
-            )
-            break
-
-        if get_resp is not None:
-            last_http_status = get_resp.status_code
-            headers = getattr(get_resp, "headers", None) or {}
-            loc = headers.get("location") if hasattr(headers, "get") else None
-
-            if get_resp.status_code in (301, 302, 303, 307, 308) and loc:
-                next_url = urljoin(current_url, loc.strip())
-                safe, reason = check_destination_safety(next_url)
-                if not safe:
-                    raise UnsafeDestinationError(f"Unsafe redirect destination: {reason}")
-                if next_url in visited:
-                    raise RedirectLoopError(
-                        f"Redirect loop detected at {_redact_url_for_log(next_url)}"
-                    )
-                if hop + 1 > MAX_REDIRECT_HOPS:
-                    raise RedirectLimitExceededError(
-                        f"Exceeded maximum redirect hops ({MAX_REDIRECT_HOPS})"
-                    )
-                visited.add(next_url)
-                current_url = next_url
-                method_used = "http_get"
-                continue
-
-            if get_resp.status_code < 400:
-                resolved = _validate_redirect_history(
-                    current_url, get_resp, visited, max_redirects=MAX_REDIRECT_HOPS - hop
+            except httpx.HTTPError as exc:
+                http_error = RedirectResolutionError(
+                    f"HTTP error during HEAD request for {_redact_url_for_log(current_url)}: {exc}"
                 )
-                if resolved != current_url:
-                    _last_resolution_method_ctx.set("http_get")
-                    logger.debug("RESOLVER SUCCESS (GET) final_url=%s", _redact_url_for_log(resolved))
-                    return resolved
 
-                # Check for HTML meta-refresh redirect
-                body_text = getattr(get_resp, "text", "") or ""
-                meta_url = _extract_meta_refresh_url(body_text, current_url)
-                if meta_url:
-                    safe, reason = check_destination_safety(meta_url)
+            if head_resp is not None:
+                meta.http_status = head_resp.status_code
+                headers = getattr(head_resp, "headers", None) or {}
+                loc = headers.get("location") if hasattr(headers, "get") else None
+
+                if head_resp.status_code in (301, 302, 303, 307, 308) and loc:
+                    next_url = urljoin(current_url, loc.strip())
+                    safe, reason = check_destination_safety(next_url)
                     if not safe:
-                        raise UnsafeDestinationError(f"Unsafe meta-refresh destination: {reason}")
-                    if meta_url in visited:
+                        raise UnsafeDestinationError(f"Unsafe redirect destination: {reason}")
+                    if next_url in visited:
                         raise RedirectLoopError(
-                            f"Redirect loop detected via meta-refresh at {_redact_url_for_log(meta_url)}"
+                            f"Redirect loop detected at {_redact_url_for_log(next_url)}"
                         )
                     if hop + 1 > MAX_REDIRECT_HOPS:
                         raise RedirectLimitExceededError(
                             f"Exceeded maximum redirect hops ({MAX_REDIRECT_HOPS})"
                         )
-                    visited.add(meta_url)
-                    current_url = meta_url
-                    method_used = "http_meta_refresh"
+                    visited.add(next_url)
+                    current_url = next_url
+                    method_used = "http_head"
                     continue
 
-                current_url = resolved
-                method_used = "http_get"
+                if head_resp.status_code < 400:
+                    resolved = _validate_redirect_history(
+                        current_url, head_resp, visited, max_redirects=MAX_REDIRECT_HOPS - hop
+                    )
+                    if resolved != current_url or is_direct_amazon_url(resolved):
+                        meta.method = "http_head"
+                        logger.debug("RESOLVER SUCCESS (HEAD) final_url=%s", _redact_url_for_log(resolved))
+                        return resolved
+
+            # 2. Fallback to GET request (many shorteners block HEAD or use meta-refresh)
+            logger.debug("RESOLVER FALLBACK TO GET url=%s", _redact_url_for_log(current_url))
+            get_resp = None
+            try:
+                try:
+                    get_resp = await _http_client.get(current_url, follow_redirects=False)
+                except TypeError:
+                    get_resp = await _http_client.get(current_url)
+            except httpx.TooManyRedirects as exc:
+                raise RedirectLimitExceededError(
+                    f"Too many redirects while resolving {_redact_url_for_log(normalized)}"
+                ) from exc
+            except httpx.TimeoutException as exc:
+                http_error = RedirectTimeoutError(
+                    f"Timeout during GET request for {_redact_url_for_log(current_url)}: {exc}"
+                )
+                break
+            except httpx.HTTPError as exc:
+                http_error = RedirectResolutionError(
+                    f"HTTP error during GET request for {_redact_url_for_log(current_url)}: {exc}"
+                )
                 break
 
-            # HTTP status >= 400 on GET
-            http_error = RedirectResolutionError(
-                f"HTTP {get_resp.status_code} when resolving {_redact_url_for_log(current_url)}"
-            )
-            break
+            if get_resp is not None:
+                meta.http_status = get_resp.status_code
+                headers = getattr(get_resp, "headers", None) or {}
+                loc = headers.get("location") if hasattr(headers, "get") else None
 
-    # 3. Playwright browser fallback when HTTP failed or remained stuck on a shortener
-    browser_mgr = _active_browser_ctx.get()
-    if browser_mgr is not None and (http_error is not None or not is_direct_amazon_url(current_url)):
-        browser_resolved = await _resolve_via_browser(current_url, browser_mgr)
-        if browser_resolved and browser_resolved != current_url:
-            _last_resolution_method_ctx.set("playwright_browser")
-            logger.debug(
-                "RESOLVER SUCCESS (PLAYWRIGHT) final_url=%s",
-                _redact_url_for_log(browser_resolved),
-            )
-            return browser_resolved
+                if get_resp.status_code in (301, 302, 303, 307, 308) and loc:
+                    next_url = urljoin(current_url, loc.strip())
+                    safe, reason = check_destination_safety(next_url)
+                    if not safe:
+                        raise UnsafeDestinationError(f"Unsafe redirect destination: {reason}")
+                    if next_url in visited:
+                        raise RedirectLoopError(
+                            f"Redirect loop detected at {_redact_url_for_log(next_url)}"
+                        )
+                    if hop + 1 > MAX_REDIRECT_HOPS:
+                        raise RedirectLimitExceededError(
+                            f"Exceeded maximum redirect hops ({MAX_REDIRECT_HOPS})"
+                        )
+                    visited.add(next_url)
+                    current_url = next_url
+                    method_used = "http_get"
+                    continue
 
-    if http_error is not None:
-        raise http_error
+                if get_resp.status_code < 400:
+                    resolved = _validate_redirect_history(
+                        current_url, get_resp, visited, max_redirects=MAX_REDIRECT_HOPS - hop
+                    )
+                    if resolved != current_url:
+                        meta.method = "http_get"
+                        logger.debug("RESOLVER SUCCESS (GET) final_url=%s", _redact_url_for_log(resolved))
+                        return resolved
 
-    _last_resolution_method_ctx.set(method_used)
-    return current_url
+                    # Check for HTML meta-refresh redirect
+                    body_text = getattr(get_resp, "text", "") or ""
+                    meta_url = _extract_meta_refresh_url(body_text, current_url)
+                    if meta_url:
+                        safe, reason = check_destination_safety(meta_url)
+                        if not safe:
+                            raise UnsafeDestinationError(f"Unsafe meta-refresh destination: {reason}")
+                        if meta_url in visited:
+                            raise RedirectLoopError(
+                                f"Redirect loop detected via meta-refresh at {_redact_url_for_log(meta_url)}"
+                            )
+                        if hop + 1 > MAX_REDIRECT_HOPS:
+                            raise RedirectLimitExceededError(
+                                f"Exceeded maximum redirect hops ({MAX_REDIRECT_HOPS})"
+                            )
+                        visited.add(meta_url)
+                        current_url = meta_url
+                        method_used = "http_meta_refresh"
+                        continue
+
+                    current_url = resolved
+                    method_used = "http_get"
+                    break
+
+                # HTTP status >= 400 on GET
+                http_error = RedirectResolutionError(
+                    f"HTTP {get_resp.status_code} when resolving {_redact_url_for_log(current_url)}"
+                )
+                break
+
+        # 3. Playwright browser fallback when HTTP failed or remained stuck on a shortener
+        if meta.browser_mgr is not None and (http_error is not None or not is_direct_amazon_url(current_url)):
+            meta.browser_attempted = True
+            browser_resolved = await _resolve_via_browser(current_url, meta.browser_mgr)
+            if browser_resolved and browser_resolved != current_url:
+                meta.method = "playwright_browser"
+                logger.debug(
+                    "RESOLVER SUCCESS (PLAYWRIGHT) final_url=%s",
+                    _redact_url_for_log(browser_resolved),
+                )
+                return browser_resolved
+
+        if http_error is not None:
+            raise http_error
+
+        meta.method = method_used
+        return current_url
+    finally:
+        _resolution_cookies_ctx.reset(token_cookies)
 
 
 def classify_resolved_url(
@@ -864,6 +968,7 @@ def classify_resolved_url(
     original_url: str = "",
     domain: str = "www.amazon.eg",
     resolution_method: str = "direct",
+    http_status: int | None = None,
 ) -> ResolvedDestination:
     """
     Step 3 of Link Resolution Pipeline:
@@ -887,6 +992,7 @@ def classify_resolved_url(
             destination_type="error",
             selected_handler="none",
             error_reason=f"unsafe_destination: {safety_reason}",
+            http_status=http_status,
         )
 
     # 1. Amazon Promotion Page
@@ -898,6 +1004,7 @@ def classify_resolved_url(
             resolution_method=resolution_method,
             destination_type="promotion",
             selected_handler="promotion_handler",
+            http_status=http_status,
         )
 
     # 2. Amazon Search Results Page
@@ -909,6 +1016,7 @@ def classify_resolved_url(
             resolution_method=resolution_method,
             destination_type="search",
             selected_handler="search_handler",
+            http_status=http_status,
         )
 
     # 3. Amazon Product Page
@@ -937,6 +1045,7 @@ def classify_resolved_url(
                 selected_handler="product_handler",
                 asin=asin,
                 product_resolution=product_res,
+                http_status=http_status,
             )
 
     # 4. Unsupported Destination
@@ -948,6 +1057,7 @@ def classify_resolved_url(
         destination_type="unsupported",
         selected_handler="none",
         error_reason=f"unsupported_destination: {_redact_url_for_log(norm)}",
+        http_status=http_status,
     )
 
 
@@ -959,12 +1069,14 @@ def _log_pipeline_diagnostics(result: ResolvedDestination) -> None:
         "  original_url=%s\n"
         "  resolved_url=%s\n"
         "  resolution_method=%s\n"
+        "  http_status=%s\n"
         "  destination_type=%s\n"
         "  selected_handler=%s\n"
         "  failure_reason=%s",
         _redact_url_for_log(result.original_url),
         _redact_url_for_log(result.resolved_url),
         result.resolution_method,
+        result.http_status if result.http_status is not None else "none",
         result.destination_type,
         result.selected_handler,
         result.error_reason or "none",
@@ -1043,22 +1155,27 @@ async def resolve_and_classify_url(
     # Step 2: Resolve URL (never requires an ASIN prior to resolution)
     resolved_url: str | None = None
     resolution_method = "direct"
+    http_status: int | None = None
 
     if is_direct_amazon_url(normalized_url):
         resolved_url = normalized_url
         resolution_method = "direct"
     else:
-        token_browser = _active_browser_ctx.set(browser)
-        token_method = _last_resolution_method_ctx.set("http_redirect")
+        meta = _RedirectAttemptMeta(browser_mgr=browser)
+        token_meta = _redirect_meta_ctx.set(meta)
         try:
             resolved_url = await resolve_redirect(normalized_url)
-            resolution_method = _last_resolution_method_ctx.get()
+            resolution_method = meta.method
+            http_status = meta.http_status
         except LinkResolutionError as exc:
+            http_status = meta.http_status
             # Try Playwright fallback if browser was provided and not yet tried
             if (
                 browser is not None
+                and not meta.browser_attempted
                 and not isinstance(exc, (UnsafeDestinationError, RedirectLoopError, RedirectLimitExceededError))
             ):
+                meta.browser_attempted = True
                 browser_url = await _resolve_via_browser(normalized_url, browser)
                 if browser_url and browser_url != normalized_url:
                     resolved_url = browser_url
@@ -1072,11 +1189,14 @@ async def resolve_and_classify_url(
                     destination_type="error",
                     selected_handler="none",
                     error_reason=f"{exc.reason_code}: {exc}",
+                    http_status=http_status,
                 )
                 _log_pipeline_diagnostics(res)
                 return res
         except Exception as exc:
-            if browser is not None:
+            http_status = meta.http_status
+            if browser is not None and not meta.browser_attempted:
+                meta.browser_attempted = True
                 browser_url = await _resolve_via_browser(normalized_url, browser)
                 if browser_url and browser_url != normalized_url:
                     resolved_url = browser_url
@@ -1090,21 +1210,23 @@ async def resolve_and_classify_url(
                     destination_type="error",
                     selected_handler="none",
                     error_reason=f"redirect_failed: {exc}",
+                    http_status=http_status,
                 )
                 _log_pipeline_diagnostics(res)
                 return res
         finally:
-            _active_browser_ctx.reset(token_browser)
-            _last_resolution_method_ctx.reset(token_method)
+            _redirect_meta_ctx.reset(token_meta)
 
         # If resolve_redirect was mocked or returned the unchanged non-Amazon shortener URL,
         # attempt Playwright fallback if a browser is available
         if (
             resolved_url
             and browser is not None
+            and not meta.browser_attempted
             and resolved_url.rstrip("/") == normalized_url.rstrip("/")
             and not is_direct_amazon_url(resolved_url)
         ):
+            meta.browser_attempted = True
             browser_url = await _resolve_via_browser(normalized_url, browser)
             if browser_url and browser_url != normalized_url:
                 resolved_url = browser_url
@@ -1116,6 +1238,7 @@ async def resolve_and_classify_url(
         original_url=raw,
         domain=domain,
         resolution_method=resolution_method,
+        http_status=http_status,
     )
     classified.normalized_url = normalized_url
     _log_pipeline_diagnostics(classified)
