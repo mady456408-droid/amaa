@@ -1064,6 +1064,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
             source_filter = "active"
         elif data == CB_SOURCES_FILTER_INACTIVE:
             source_filter = "inactive"
+        await _refresh_placeholder_source_names(app, db, force=(data == CB_SOURCES))
         await _safe_edit_message_text(
             query,
             _sources_menu_text(db, source_filter=source_filter),
@@ -2101,12 +2102,13 @@ async def receive_source_id(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return AWAIT_SOURCE_ID
 
     channel_id = int(match.group())
-    name = text if text != str(channel_id) else f"Channel {channel_id}"
     db = _db(context)
+    resolved_title = await _resolve_channel_title(context.application, channel_id)
+    name = resolved_title or (text if text != str(channel_id) else f"Channel {channel_id}")
     if db.add_source(channel_id, name):
         refresh_runtime_config(context.application)
         await update.message.reply_text(
-            f"✅ Added source <code>{channel_id}</code>",
+            f"✅ Added source <b>{html.escape(name)}</b>\n<code>{channel_id}</code>",
             parse_mode="HTML",
         )
     else:
@@ -2178,14 +2180,17 @@ async def receive_forward(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 f"✅ Destination: <code>{channel_id}</code>",
                 parse_mode="HTML",
             )
-        elif db.add_source(channel_id, f"Channel {channel_id}"):
-            refresh_runtime_config(context.application)
-            await msg.reply_text(
-                f"✅ Added source <code>{channel_id}</code>",
-                parse_mode="HTML",
-            )
         else:
-            await msg.reply_text("Source already exists.")
+            resolved_title = await _resolve_channel_title(context.application, channel_id)
+            name = resolved_title or f"Channel {channel_id}"
+            if db.add_source(channel_id, name):
+                refresh_runtime_config(context.application)
+                await msg.reply_text(
+                    f"✅ Added source <b>{html.escape(name)}</b>\n<code>{channel_id}</code>",
+                    parse_mode="HTML",
+                )
+            else:
+                await msg.reply_text("Source already exists.")
         return ConversationHandler.END
 
     await msg.reply_text("Forward a channel post or send a channel ID.")
@@ -2625,6 +2630,49 @@ async def _destinations_menu_text(db: Database) -> str:
         f"Enabled: <b>{enabled_count}</b>\n\n"
         f"Manage where your posts are published."
     )
+
+
+def _is_placeholder_source_name(name: str | None, channel_id: int) -> bool:
+    if not name or not name.strip():
+        return True
+    cleaned = name.strip()
+    return cleaned == str(channel_id) or cleaned.startswith("Channel ")
+
+
+async def _resolve_channel_title(app, channel_id: int) -> str | None:
+    """Resolve a Telegram channel/chat title from its numeric ID using Telethon or Bot API."""
+    if app is not None:
+        bot_data = getattr(app, "bot_data", None) or {}
+        tc = bot_data.get("telethon_client")
+        if tc is not None:
+            try:
+                if tc.is_connected():
+                    entity = await tc.get_entity(channel_id)
+                    title = (getattr(entity, "title", None) or "").strip()
+                    if title:
+                        return title
+            except Exception:
+                pass
+        bot = getattr(app, "bot", None)
+        if bot is not None:
+            try:
+                chat = await bot.get_chat(channel_id)
+                title = (getattr(chat, "title", None) or "").strip()
+                if title:
+                    return title
+            except Exception:
+                pass
+    return None
+
+
+async def _refresh_placeholder_source_names(app, db: Database, *, force: bool = False) -> None:
+    """Populate real channel titles for sources stored with placeholder IDs."""
+    for s in db.list_sources():
+        cid = s["channel_id"]
+        if force or _is_placeholder_source_name(s.get("channel_name"), cid):
+            title = await _resolve_channel_title(app, cid)
+            if title and title != s.get("channel_name"):
+                db.update_source_name(cid, title)
 
 
 def _sources_menu_text(db: Database, source_filter: str = "all") -> str:

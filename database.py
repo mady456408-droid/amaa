@@ -542,6 +542,15 @@ class Database:
             conn.commit()
             return cur.rowcount > 0
 
+    def update_source_name(self, channel_id: int, channel_name: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE sources SET channel_name = ? WHERE channel_id = ?",
+                (channel_name, channel_id),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
     def get_source_by_channel_id(self, channel_id: int) -> dict[str, Any] | None:
         with self._connect() as conn:
             row = conn.execute(
