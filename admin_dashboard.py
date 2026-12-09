@@ -1,3 +1,4 @@
+import html
 import logging
 import re
 from pathlib import Path
@@ -87,6 +88,12 @@ CB_ADD_CURRENT = "adm:add:current"
 CB_REMOVE = "adm:remove"
 CB_REMOVE_ITEM = "adm:rm:"
 CB_LIST = "adm:list"
+CB_SOURCES = "adm:sources"
+CB_SOURCES_FILTER_ALL = "adm:sources:f:all"
+CB_SOURCES_FILTER_ACTIVE = "adm:sources:f:active"
+CB_SOURCES_FILTER_INACTIVE = "adm:sources:f:inactive"
+CB_SOURCE_TOGGLE = "adm:src:tog:"
+CB_SOURCE_DEL = "adm:src:del:"
 CB_DEST = "adm:dest"
 CB_DEST_MANUAL = "adm:dest:manual"
 CB_DEST_CURRENT = "adm:dest:current"
@@ -219,11 +226,7 @@ def _main_keyboard(paused: bool, telethon_connected: bool = True) -> InlineKeybo
     rows.extend(
         [
             [
-                InlineKeyboardButton("➕ Add Source", callback_data=CB_ADD),
-                InlineKeyboardButton("➖ Remove Source", callback_data=CB_REMOVE),
-            ],
-            [
-                InlineKeyboardButton("📋 List Sources", callback_data=CB_LIST),
+                InlineKeyboardButton("📡 Sources", callback_data=CB_SOURCES),
                 InlineKeyboardButton("📢 Destinations", callback_data=CB_DESTINATIONS),
             ],
             [
@@ -1055,24 +1058,52 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
             )
         return ConversationHandler.END
 
-    if data == CB_LIST:
-        sources = db.list_sources()
-        if not sources:
-            text = "📋 No sources configured."
-        else:
-            lines = ["📋 <b>Source channels</b>\n"]
-            for s in sources:
-                st = "active" if s["active"] else "inactive"
-                lines.append(
-                    f"• <b>{s['channel_name']}</b>\n"
-                    f"  ID: <code>{s['channel_id']}</code>\n"
-                    f"  Status: {st}"
-                )
-            text = "\n".join(lines)
+    if data in (CB_LIST, CB_SOURCES, CB_SOURCES_FILTER_ALL, CB_SOURCES_FILTER_ACTIVE, CB_SOURCES_FILTER_INACTIVE):
+        source_filter = "all"
+        if data == CB_SOURCES_FILTER_ACTIVE:
+            source_filter = "active"
+        elif data == CB_SOURCES_FILTER_INACTIVE:
+            source_filter = "inactive"
         await _safe_edit_message_text(
             query,
-            text,
-            reply_markup=_keyboard_for_app(app, paused),
+            _sources_menu_text(db, source_filter=source_filter),
+            reply_markup=_sources_keyboard(db, source_filter=source_filter),
+            parse_mode="HTML",
+        )
+        return ConversationHandler.END
+
+    if data.startswith(CB_SOURCE_TOGGLE):
+        payload = data[len(CB_SOURCE_TOGGLE) :]
+        source_filter, _, cid_str = payload.partition(":")
+        if not cid_str:
+            cid_str = source_filter
+            source_filter = "all"
+        channel_id = int(cid_str)
+        src = db.get_source_by_channel_id(channel_id)
+        if src:
+            db.set_source_active(channel_id, not bool(src["active"]))
+            refresh_runtime_config(app)
+        await _safe_edit_message_text(
+            query,
+            _sources_menu_text(db, source_filter=source_filter),
+            reply_markup=_sources_keyboard(db, source_filter=source_filter),
+            parse_mode="HTML",
+        )
+        return ConversationHandler.END
+
+    if data.startswith(CB_SOURCE_DEL):
+        payload = data[len(CB_SOURCE_DEL) :]
+        source_filter, _, cid_str = payload.partition(":")
+        if not cid_str:
+            cid_str = source_filter
+            source_filter = "all"
+        channel_id = int(cid_str)
+        if db.remove_source(channel_id):
+            refresh_runtime_config(app)
+        await _safe_edit_message_text(
+            query,
+            _sources_menu_text(db, source_filter=source_filter),
+            reply_markup=_sources_keyboard(db, source_filter=source_filter),
             parse_mode="HTML",
         )
         return ConversationHandler.END
@@ -2594,6 +2625,93 @@ async def _destinations_menu_text(db: Database) -> str:
         f"Enabled: <b>{enabled_count}</b>\n\n"
         f"Manage where your posts are published."
     )
+
+
+def _sources_menu_text(db: Database, source_filter: str = "all") -> str:
+    """Build formatted text for the /admin Sources panel showing active and inactive channels."""
+    all_sources = db.list_sources()
+    active_count = sum(1 for s in all_sources if s.get("active"))
+    inactive_count = len(all_sources) - active_count
+
+    if source_filter == "active":
+        filtered = [s for s in all_sources if s.get("active")]
+        filter_label = "Active"
+    elif source_filter == "inactive":
+        filtered = [s for s in all_sources if not s.get("active")]
+        filter_label = "Inactive"
+    else:
+        filtered = all_sources
+        filter_label = "All"
+
+    header = (
+        "📡 <b>Source Channels</b>\n"
+        f"🟢 Active: <b>{active_count}</b> | ⏸ Inactive: <b>{inactive_count}</b> | Total: <b>{len(all_sources)}</b>\n"
+        f"Filter: <b>{filter_label}</b>\n"
+    )
+    if not filtered:
+        return header + "\nNo source channels match this filter."
+
+    lines = [header]
+    for s in filtered:
+        icon = "🟢 Active" if s.get("active") else "⏸ Inactive"
+        name = html.escape(str(s.get("channel_name") or s["channel_id"]))
+        lines.append(f"{icon} — <b>{name}</b>\n   ID: <code>{s['channel_id']}</code>")
+    lines.append("\nTap a channel button below to toggle Active/Inactive, or 🗑 to remove.")
+    return "\n".join(lines)
+
+
+def _sources_keyboard(db: Database, source_filter: str = "all") -> InlineKeyboardMarkup:
+    """Build inline keyboard for filtering, toggling, adding, and removing sources."""
+    all_sources = db.list_sources()
+    active_count = sum(1 for s in all_sources if s.get("active"))
+    inactive_count = len(all_sources) - active_count
+
+    if source_filter == "active":
+        filtered = [s for s in all_sources if s.get("active")]
+    elif source_filter == "inactive":
+        filtered = [s for s in all_sources if not s.get("active")]
+    else:
+        source_filter = "all"
+        filtered = all_sources
+
+    def _tab(label: str, key: str) -> str:
+        return f"• {label} •" if source_filter == key else label
+
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(_tab(f"All ({len(all_sources)})", "all"), callback_data=CB_SOURCES_FILTER_ALL),
+            InlineKeyboardButton(_tab(f"🟢 ({active_count})", "active"), callback_data=CB_SOURCES_FILTER_ACTIVE),
+            InlineKeyboardButton(_tab(f"⏸ ({inactive_count})", "inactive"), callback_data=CB_SOURCES_FILTER_INACTIVE),
+        ]
+    ]
+
+    for s in filtered:
+        cid = s["channel_id"]
+        icon = "🟢" if s.get("active") else "⏸"
+        title = str(s.get("channel_name") or cid)
+        if len(title) > 28:
+            title = title[:27] + "…"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"{icon} {title}",
+                    callback_data=f"{CB_SOURCE_TOGGLE}{source_filter}:{cid}",
+                ),
+                InlineKeyboardButton(
+                    "🗑",
+                    callback_data=f"{CB_SOURCE_DEL}{source_filter}:{cid}",
+                ),
+            ]
+        )
+
+    rows.append(
+        [
+            InlineKeyboardButton("➕ Add Source", callback_data=CB_ADD),
+            InlineKeyboardButton("🔄 Refresh", callback_data=CB_SOURCES),
+        ]
+    )
+    rows.append([InlineKeyboardButton("« Back", callback_data=CB_MAIN)])
+    return InlineKeyboardMarkup(rows)
 
 
 async def _destinations_list_text(db: Database) -> str:
